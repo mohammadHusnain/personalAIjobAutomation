@@ -1,0 +1,46 @@
+scoring:
+  weights:
+    role_family: 20
+    experience: 20
+    technical: 20
+    location: 15
+    seniority: 10
+    freshness: 10
+    company_quality: 5
+
+  bands:
+    high: 80
+    review: 65
+    low: 50
+
+filters:
+  experience_months_max: 24       # STRICT 0-2 years; exclude anything above
+  if_experience_unstated: entry_level_only
+  location_priority:
+    - Lahore
+    - Islamabad
+    - Rawalpindi
+    - Karachi
+    - other_pk
+    - remote_pk_eligible
+  remote_requires_pakistan_eligible: true
+
+cache:
+  ttl_hours:
+    listings: 12
+    company_pages: 48
+  directory: "data/cache"
+
+rate_limit:
+  min_interval_seconds: 2
+  max_requests_per_run: 60
+
+storage:
+  db_path: "data/jobsearch.db"
+  exports_dir: "data/exports"
+  reports_dir: "data/reports"
+  logs_dir: "data/logs"
+
+reporting:
+  daily_format: markdown
+  weekly_format: markdown

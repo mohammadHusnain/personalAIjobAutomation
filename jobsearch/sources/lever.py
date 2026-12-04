@@ -1,0 +1,103 @@
+"""Lever public postings API adapter (PRD §8 — ats_public/free_api)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
+
+from .base import RawListing, SourceAdapter
+from .registry import register
+
+if TYPE_CHECKING:
+    from jobsearch.config import Config
+    from .http_client import HttpClient
+
+logger = logging.getLogger(__name__)
+
+_SLUG_RE = re.compile(r"jobs\.lever\.co/([a-zA-Z0-9_-]+)")
+_API_URL = "https://api.lever.co/v0/postings/{slug}?mode=json"
+
+
+def _extract_slugs(config: Config) -> list[tuple[str, str]]:
+    """Return (company_name, lever_slug) pairs from career page config."""
+    slugs: list[tuple[str, str]] = []
+    for page in config.sources.company_career_pages:
+        url = page.get("careers_url", "")
+        m = _SLUG_RE.search(url)
+        if m:
+            slugs.append((page["name"], m.group(1)))
+        elif page.get("ats_type") == "lever" and url:
+            parts = url.rstrip("/").rsplit("/", 1)
+            if len(parts) == 2 and parts[1]:
+                slugs.append((page["name"], parts[1]))
+    return slugs
+
+
+def _epoch_ms_to_iso(ms: int | float) -> str:
+    """Convert epoch milliseconds to ISO date string."""
+    try:
+        dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+        return dt.strftime("%Y-%m-%d")
+    except (ValueError, OSError, TypeError):
+        return ""
+
+
+@register
+class LeverAdapter(SourceAdapter):
+    """Fetch jobs from Lever public postings API."""
+
+    def __init__(self, *, http_client: HttpClient, config: Config, **kwargs: object):
+        self._http = http_client
+        self._slugs = _extract_slugs(config)
+
+    @property
+    def name(self) -> str:
+        return "lever"
+
+    def available(self) -> bool:
+        return len(self._slugs) > 0
+
+    async def fetch(self) -> list[RawListing]:
+        all_listings: list[RawListing] = []
+        for company_name, slug in self._slugs:
+            url = _API_URL.format(slug=slug)
+            try:
+                body = await self._http.get(
+                    url, "lever", cache_category="company_pages"
+                )
+                postings = json.loads(body)
+                if not isinstance(postings, list):
+                    logger.warning("Lever '%s': expected list, got %s", slug, type(postings).__name__)
+                    continue
+                for posting in postings:
+                    cats = posting.get("categories") or {}
+                    created_at = posting.get("createdAt", 0)
+                    iso_date = _epoch_ms_to_iso(created_at)
+                    description = posting.get("descriptionPlain") or posting.get("description", "")
+                    listing = RawListing(
+                        source_name="lever",
+                        company_raw=company_name,
+                        title_raw=posting.get("text", ""),
+                        location_raw=cats.get("location", ""),
+                        url=posting.get("hostedUrl", ""),
+                        posted_date_raw=iso_date,
+                        description_raw=description,
+                        work_mode_raw=cats.get("commitment", ""),
+                        extra={
+                            "lever_id": posting.get("id", ""),
+                            "apply_url": posting.get("applyUrl", ""),
+                        },
+                    )
+                    all_listings.append(listing)
+                logger.info(
+                    "Lever slug '%s': fetched %d postings", slug, len(postings)
+                )
+            except Exception:
+                logger.warning(
+                    "Lever slug '%s' (%s) failed",
+                    slug, company_name, exc_info=True,
+                )
+        return all_listings

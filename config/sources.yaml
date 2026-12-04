@@ -1,0 +1,91 @@
+sources:
+  - name: rozee
+    display_name: "Rozee.pk"
+    source_type: pakistani_portal
+    access_method: public_pages
+    docs_url: "https://www.rozee.pk"
+    free_quota: "Respect rate limits; no API key required"
+    terms_attribution: "Public job listings; respect robots.txt"
+    enabled: true
+    priority: 1
+    fallback: browser_assisted
+
+  - name: mustakbil
+    display_name: "Mustakbil.com"
+    source_type: pakistani_portal
+    access_method: public_pages
+    docs_url: "https://www.mustakbil.com"
+    free_quota: "Public listings; respect rate limits"
+    terms_attribution: "Robots-respecting access"
+    enabled: true
+    priority: 1
+    fallback: browser_assisted
+
+  - name: jobee
+    display_name: "Jobee.pk"
+    source_type: pakistani_portal
+    access_method: public_pages
+    docs_url: "https://www.jobee.pk"
+    free_quota: "Public pages where permitted"
+    terms_attribution: "Capture original apply link"
+    enabled: true
+    priority: 1
+    fallback: manual
+
+  - name: greenhouse
+    display_name: "Greenhouse (public boards)"
+    source_type: ats_public
+    access_method: free_api
+    docs_url: "https://developers.greenhouse.io/harvest.html"
+    free_quota: "Free public endpoints — no key"
+    terms_attribution: "Public job board API"
+    enabled: true
+    priority: 3
+    fallback: null
+
+  - name: lever
+    display_name: "Lever (public postings)"
+    source_type: ats_public
+    access_method: free_api
+    docs_url: "https://github.com/lever/postings-api"
+    free_quota: "Free public endpoints — no key"
+    terms_attribution: "Public postings API"
+    enabled: true
+    priority: 3
+    fallback: null
+
+  - name: linkedin
+    display_name: "LinkedIn Jobs"
+    source_type: big_board
+    access_method: browse_only
+    docs_url: "https://www.linkedin.com/robots.txt"
+    free_quota: "Normal browsing only; no scraping"
+    terms_attribution: "Permitted browsing. No scraping, bulk actions, or auth bypass."
+    enabled: true
+    priority: 4
+    fallback: manual
+
+  - name: indeed
+    display_name: "Indeed Pakistan"
+    source_type: big_board
+    access_method: browse_only
+    docs_url: "https://www.indeed.com/robots.txt"
+    free_quota: "Public browsing / official RSS where offered"
+    terms_attribution: "No bypassing controls"
+    enabled: true
+    priority: 4
+    fallback: manual
+
+company_career_pages:
+  - name: "Systems Ltd"
+    careers_url: ""
+  - name: "Arbisoft"
+    careers_url: ""
+  - name: "NETSOL Technologies"
+    careers_url: ""
+  - name: "Devsinc"
+    careers_url: ""
+  - name: "10Pearls"
+    careers_url: ""
+  - name: "VentureDive"
+    careers_url: ""

@@ -1,0 +1,60 @@
+name: ""                          # confirmed by user before first run
+experience_years: 1.5
+current_role: "AI Product Engineer at TamannaLabs"
+
+positioning:
+  - Product Engineer
+  - Full-Stack Engineer
+  - Frontend Engineer
+  - Backend Engineer
+  - React/Next.js Developer
+  - Node.js Developer
+  - Software Engineer
+  - Web Application Developer
+
+skills:
+  frontend:
+    - React
+    - Next.js
+    - TypeScript
+    - JavaScript
+    - Tailwind CSS
+  backend:
+    - Node.js
+    - Express
+    - MongoDB
+    - PostgreSQL
+    - Python
+    - Django
+  tools:
+    - OpenAI APIs
+    - RAG
+    - LangChain
+    - ChromaDB
+    - n8n
+
+notable_projects:
+  - name: TamannaMap
+    description: "Live production UAE B2B real-estate platform with multiple user portals"
+    stack: [React, Next.js, Node.js, MongoDB]
+
+locations:
+  base: "Lahore, Pakistan"
+  areas:
+    - Gulberg
+    - DHA
+    - Johar Town
+    - Model Town
+    - Arfa Software Technology Park
+  modes:
+    - onsite
+    - hybrid
+    - remote
+  remote_scope: pakistan_eligible
+
+links:
+  portfolio: ""       # filled from user-confirmed values
+  github: ""
+  linkedin: ""
+
+cv_path: ""            # path to CV in user-controlled folder
