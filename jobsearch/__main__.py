@@ -7,25 +7,27 @@ import asyncio
 import json
 import logging
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import ConfigError, load_config
 from .db import (
     get_company, get_connection, list_companies, list_jobs, list_ranked_jobs,
-    migrate, schema_version, table_exists, count_jobs, upsert_company,
+    list_unevaluated_jobs, migrate, schema_version, table_exists, count_jobs, upsert_company,
 )
 from .application import (
     ApprovalError, approve_pack, build_pack, cover_note_ready, list_review_queue,
     mark_due_follow_ups, record_application,
 )
-from .discovery import run_discovery
-from .evaluation import export_eval_batch, import_eval_results
+from .discovery import check_sources, run_discovery
+from .evaluation import export_eval_batch, import_eval_results, parse_eval_text
 from .exporters import export_csv, export_xlsx
 from .logging_setup import setup_logging
 from .models import Company, JobStatus
 from .reporting import build_daily_report, build_weekly_report, write_report
 from .tracker import (
-    InvalidTransitionError, get_job_with_history, list_follow_ups, transition_job,
+    GatedTransitionError, InvalidTransitionError, canonical_status, get_job_with_history,
+    list_follow_ups, transition_job,
 )
 
 logger = logging.getLogger(__name__)
@@ -265,6 +267,10 @@ def cmd_discover(args: argparse.Namespace) -> int:
         print(f"  Errors:           {result.total_errors}")
         for err in result.errors:
             print(f"    - {err}")
+    if result.warnings:
+        print(f"  Warnings:         {len(result.warnings)}")
+        for w in result.warnings[:15]:
+            print(f"    - {w}")
 
     if result.new_jobs:
         print(f"\nNew jobs (showing up to 10):")
@@ -288,11 +294,14 @@ def cmd_eval_export(args: argparse.Namespace) -> int:
     status = getattr(args, "status", "New")
     limit = getattr(args, "limit", 20)
 
-    jobs = list_jobs(conn, status=status, limit=limit)
+    if getattr(args, "include_evaluated", False):
+        jobs = list_jobs(conn, status=status, limit=limit)
+    else:
+        jobs = list_unevaluated_jobs(conn, status=status, limit=limit)
     conn.close()
 
     if not jobs:
-        print(f"No jobs with status '{status}' to export for evaluation.")
+        print(f"No unevaluated jobs with status '{status}' to export for evaluation.")
         return 0
 
     path = export_eval_batch(jobs, cfg, cfg.exports_dir)
@@ -318,7 +327,7 @@ def cmd_eval_import(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        data = json.loads(file_path.read_text(encoding="utf-8"))
+        data = parse_eval_text(file_path.read_text(encoding="utf-8-sig"))
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         print(f"Invalid JSON: {e}", file=sys.stderr)
         return 1
@@ -327,6 +336,15 @@ def cmd_eval_import(args: argparse.Namespace) -> int:
     migrate(conn)
     result = import_eval_results(conn, data, cfg)
     conn.close()
+
+    if result.messages:
+        print(f"Rejected: the file has {result.errors} problem(s); nothing was imported.",
+              file=sys.stderr)
+        for msg in result.messages[:10]:
+            print(f"  - {msg}", file=sys.stderr)
+        if len(result.messages) > 10:
+            print(f"  ...and {len(result.messages) - 10} more", file=sys.stderr)
+        return 1
 
     print("Evaluation Import Results")
     print("=" * 35)
@@ -351,7 +369,8 @@ def cmd_rank(args: argparse.Namespace) -> int:
 
     band = getattr(args, "band", None)
     limit = getattr(args, "limit", 20)
-    results = list_ranked_jobs(conn, fit_band=band, limit=limit)
+    results = list_ranked_jobs(conn, fit_band=band, limit=limit,
+                               include_inactive=getattr(args, "all", False))
     conn.close()
 
     if not results:
@@ -448,11 +467,22 @@ def cmd_track_set(args: argparse.Namespace) -> int:
     cfg = load_config(Path.cwd())
     setup_logging(cfg.logs_dir)
 
+    status = canonical_status(args.status)
+    if status is None:
+        print(f"Unknown status '{args.status}'. Valid: {', '.join(s.value for s in JobStatus)}",
+              file=sys.stderr)
+        return 1
+    args.status = status
+
     conn = get_connection(cfg.db_path)
     migrate(conn)
 
     try:
-        transition_job(conn, args.job, args.status, note=getattr(args, "note", "") or "")
+        transition_job(conn, args.job, status, note=getattr(args, "note", "") or "")
+    except GatedTransitionError as e:
+        print(f"Blocked: {e}", file=sys.stderr)
+        conn.close()
+        return 1
     except InvalidTransitionError as e:
         print(f"Invalid transition: {e}", file=sys.stderr)
         conn.close()
@@ -525,6 +555,48 @@ def cmd_track_follow_ups(args: argparse.Namespace) -> int:
             f"{job.title[:30]:<30}  {job.location}"
         )
     print(f"\n{len(jobs)} jobs pending follow-up.")
+    return 0
+
+
+def cmd_sources(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+    conn = _open_db(cfg)
+
+    if getattr(args, "sources_action", None) == "test":
+        cfg.cache_dir.mkdir(parents=True, exist_ok=True)
+        results = asyncio.run(check_sources(cfg, getattr(args, "source", None)))
+        if not results:
+            print("No enabled source matched.")
+            conn.close()
+            return 1
+        now = datetime.now(timezone.utc).isoformat()
+        for r in results:
+            conn.execute("INSERT OR IGNORE INTO sources (source) VALUES (?)", (r.name,))
+            conn.execute(
+                "UPDATE sources SET health = ?, last_tested = ? WHERE source = ?",
+                (r.health, now, r.name),
+            )
+        conn.commit()
+        conn.close()
+        print(f"{'Source':<12}  {'Health':<15}  {'Jobs':>5}  Detail")
+        print("-" * 90)
+        for r in results:
+            print(f"{r.name:<12}  {r.health:<15}  {r.listings:>5}  {r.detail}")
+        return 1 if any(r.health == "failed" for r in results) else 0
+
+    health = {
+        row["source"]: (row["health"], row["last_tested"])
+        for row in conn.execute("SELECT source, health, last_tested FROM sources").fetchall()
+    }
+    conn.close()
+    print(f"{'Source':<12}  {'Enabled':<7}  {'Access':<12}  {'Health':<15}  Last tested")
+    print("-" * 80)
+    for s in cfg.sources.sources:
+        h, tested = health.get(s.name, ("unknown", ""))
+        print(f"{s.name:<12}  {'yes' if s.enabled else 'no':<7}  {s.access_method:<12}  "
+              f"{h or 'unknown':<15}  {(tested or 'never')[:19]}")
+    print("\nRun 'python -m jobsearch sources test' to check each source live.")
     return 0
 
 
@@ -685,12 +757,16 @@ def build_parser() -> argparse.ArgumentParser:
     eval_export_p = eval_sub.add_parser("export", help="Export a batch for Claude scoring")
     eval_export_p.add_argument("--limit", type=int, default=20, help="Max jobs to export (default: 20)")
     eval_export_p.add_argument("--status", default="New", help="Filter by job status (default: New)")
+    eval_export_p.add_argument("--include-evaluated", action="store_true",
+                               help="Also re-export jobs that already have an evaluation")
     eval_import_p = eval_sub.add_parser("import", help="Import validated evaluation JSON")
     eval_import_p.add_argument("--file", required=True, help="Path to evaluation response JSON")
 
     rank_p = sub.add_parser("rank", help="Apply bands & blockers, list top opportunities")
     rank_p.add_argument("--band", default=None, help="Filter by fit band (e.g. 'High priority')")
     rank_p.add_argument("--limit", type=int, default=20, help="Max jobs to show (default: 20)")
+    rank_p.add_argument("--all", action="store_true",
+                        help="Include ineligible, duplicate, closed and withdrawn jobs")
     research_p = sub.add_parser("research", help="Record company research")
     research_sub = research_p.add_subparsers(dest="research_action")
     research_add_p = research_sub.add_parser("add", help="Add or update company research")
@@ -738,7 +814,10 @@ def build_parser() -> argparse.ArgumentParser:
     track_follow_ups_p = track_sub.add_parser("follow-ups", help="List jobs pending follow-up")
     track_follow_ups_p.add_argument("--limit", type=int, default=20, help="Max jobs to show")
 
-    sub.add_parser("sources", help="Test source reachability")
+    sources_p = sub.add_parser("sources", help="List sources or test their reachability")
+    sources_sub = sources_p.add_subparsers(dest="sources_action")
+    sources_test_p = sources_sub.add_parser("test", help="Fetch each enabled source once (no DB writes)")
+    sources_test_p.add_argument("--source", default=None, help="Test only this source")
 
     report_p = sub.add_parser("report", help="Generate daily or weekly reports")
     report_sub = report_p.add_subparsers(dest="report_action")
@@ -760,6 +839,7 @@ COMMANDS = {
     "rank": cmd_rank,
     "prepare": cmd_prepare,
     "record": cmd_record,
+    "sources": cmd_sources,
 }
 
 

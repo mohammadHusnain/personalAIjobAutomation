@@ -47,7 +47,7 @@ def export_xlsx(
     filename: str | None = None,
 ) -> Path:
     """Export jobs to an XLSX file with formatting. Returns the path to the written file."""
-    from jobsearch.exporters import EXPORT_COLUMNS
+    from jobsearch.exporters import EXPORT_COLUMNS, safe_cell
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -73,7 +73,7 @@ def export_xlsx(
         d = job.to_dict()
         for col_idx, col_name in enumerate(EXPORT_COLUMNS, start=1):
             value = d.get(col_name, "")
-            cell = ws.cell(row=row_idx, column=col_idx, value=value)
+            cell = ws.cell(row=row_idx, column=col_idx, value=safe_cell(value))
             if col_name in _URL_COLUMNS and isinstance(value, str) and value.startswith("http"):
                 cell.hyperlink = value
                 cell.font = _LINK_FONT

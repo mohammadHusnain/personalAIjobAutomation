@@ -225,6 +225,30 @@ def list_jobs(
     return [Job.from_row(dict(r)) for r in rows]
 
 
+def list_unevaluated_jobs(
+    conn: sqlite3.Connection,
+    status: str | None = None,
+    limit: int = 50,
+) -> list[Job]:
+    """Jobs that have no evaluation row yet, newest first."""
+    clause = " AND j.status = ?" if status else ""
+    params: tuple[Any, ...] = (status, limit) if status else (limit,)
+    rows = conn.execute(
+        "SELECT j.* FROM jobs j LEFT JOIN evaluation e ON j.job_id = e.job_id "
+        f"WHERE e.job_id IS NULL{clause} ORDER BY j.discovered_at DESC LIMIT ?",
+        params,
+    ).fetchall()
+    return [Job.from_row(dict(r)) for r in rows]
+
+
+def get_job_id_by_dedup_key(conn: sqlite3.Connection, dedup_key: str) -> str | None:
+    """Return the job_id holding this dedup_key, or None."""
+    row = conn.execute(
+        "SELECT job_id FROM jobs WHERE dedup_key = ?", (dedup_key,)
+    ).fetchone()
+    return row["job_id"] if row else None
+
+
 def update_job_status(
     conn: sqlite3.Connection,
     job_id: str,
@@ -450,35 +474,39 @@ def list_evaluations(
     return [Evaluation.from_row(dict(r)) for r in rows]
 
 
+INACTIVE_STATUSES: tuple[str, ...] = ("Ineligible", "Duplicate", "Closed", "Withdrawn")
+
+
 def list_ranked_jobs(
     conn: sqlite3.Connection,
     fit_band: str | None = None,
     limit: int = 50,
+    include_inactive: bool = False,
 ) -> list[tuple[Job, Evaluation]]:
-    """Join jobs + evaluation, ordered by score DESC. Only evaluated jobs."""
+    """Join jobs + evaluation, ordered by score DESC. Only evaluated jobs.
+
+    Inactive jobs (ineligible, duplicate, closed, withdrawn) are excluded unless requested.
+    """
+    clauses: list[str] = []
+    params: list[Any] = []
     if fit_band:
-        rows = conn.execute(
-            "SELECT j.*, e.role_fit, e.experience_fit, e.technical_fit, "
-            "e.location_fit, e.seniority_fit, e.freshness_evidence, "
-            "e.company_quality, e.total_score, e.pre_score, e.fit_band, "
-            "e.hard_blockers, e.missing_requirements, e.rationale, "
-            "e.next_action, e.evaluated_at "
-            "FROM jobs j INNER JOIN evaluation e ON j.job_id = e.job_id "
-            "WHERE e.fit_band = ? "
-            "ORDER BY e.total_score DESC LIMIT ?",
-            (fit_band, limit),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT j.*, e.role_fit, e.experience_fit, e.technical_fit, "
-            "e.location_fit, e.seniority_fit, e.freshness_evidence, "
-            "e.company_quality, e.total_score, e.pre_score, e.fit_band, "
-            "e.hard_blockers, e.missing_requirements, e.rationale, "
-            "e.next_action, e.evaluated_at "
-            "FROM jobs j INNER JOIN evaluation e ON j.job_id = e.job_id "
-            "ORDER BY e.total_score DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        clauses.append("e.fit_band = ?")
+        params.append(fit_band)
+    if not include_inactive:
+        clauses.append(f"j.status NOT IN ({', '.join('?' * len(INACTIVE_STATUSES))})")
+        params.extend(INACTIVE_STATUSES)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
+    rows = conn.execute(
+        "SELECT j.*, e.role_fit, e.experience_fit, e.technical_fit, "
+        "e.location_fit, e.seniority_fit, e.freshness_evidence, "
+        "e.company_quality, e.total_score, e.pre_score, e.fit_band, "
+        "e.hard_blockers, e.missing_requirements, e.rationale, "
+        "e.next_action, e.evaluated_at "
+        f"FROM jobs j INNER JOIN evaluation e ON j.job_id = e.job_id{where} "
+        "ORDER BY e.total_score DESC LIMIT ?",
+        tuple(params),
+    ).fetchall()
 
     results: list[tuple[Job, Evaluation]] = []
     for r in rows:

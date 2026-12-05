@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 _ADAPTER_MODULES = [
     "jobsearch.sources.greenhouse",
     "jobsearch.sources.lever",
+    "jobsearch.sources.workable",
     "jobsearch.sources.rozee",
     "jobsearch.sources.mustakbil",
     "jobsearch.sources.jobee",

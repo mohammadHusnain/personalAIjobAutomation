@@ -8,7 +8,18 @@ from datetime import datetime, timezone
 from .config import Config, ScoringWeights
 from .models import FitBand, Job
 
-_EXP_PATTERN = re.compile(r"(\d+)\+?\s*(?:to\s*\d+\s*)?(?:years?|yrs?|yr)", re.IGNORECASE)
+# Captures "1.5 years", "2+ yrs", "3-5 years", "2 to 4 years", "6 months"; ranges use the upper bound.
+_EXP_PATTERN = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*\+?\s*"
+    r"(?:(?:-|–|—|to)\s*(\d+(?:\.\d+)?)\s*\+?\s*)?"
+    r"(years?|yrs?|months?)\b",
+    re.IGNORECASE,
+)
+
+# A year count in free-text descriptions only counts as a requirement near one of these words,
+# so "founded 15 years ago" does not block a job.
+_EXP_CONTEXT = re.compile(r"experien|\bexp\b|professional|industry|relevant|hands[\s-]on", re.IGNORECASE)
+_EXP_CONTEXT_WINDOW = 40
 
 _ENTRY_LEVEL_PATTERN = re.compile(
     r"\b(intern|internship|trainee|fresh\s*grad(?:uate)?|entry[\s-]level|junior|jr\.?|associate)\b",
@@ -20,18 +31,69 @@ _SENIOR_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_REGION_FULL = r"(?i:united\s+states|united\s+kingdom|europe|european\s+union|canada|north\s+america)"
+_REGION_ABBR = r"(?:US|U\.S\.|USA|UK|U\.K\.|EU)"
+_REGION = rf"(?:(?i:the\s+)?(?:{_REGION_FULL}|{_REGION_ABBR}))"
+_REGION_LOCK = re.compile(
+    rf"\b{_REGION}[\s-]+(?i:only|residents\s+only)\b"
+    rf"|(?i:\bmust\s+(?:be\s+)?(?:located|based|residing|reside|living|live)\s+in\s+){_REGION}\b"
+    rf"|(?i:\b(?:legally\s+)?authori[sz]ed\s+to\s+work\s+in\s+){_REGION}\b"
+)
+
+
+_GENERIC_TECH_TITLE = re.compile(r"\b(developer|engineer|programmer|software)\b")
+_FULL_SKILL_HITS = 4
+
+
+def _has_term(term: str, text: str) -> bool:
+    """Whole-term match, so 'rag' does not match 'storage' and 'express' not 'expressive'."""
+    return re.search(rf"(?<!\w){re.escape(term.lower())}(?!\w)", text) is not None
+
+
+def _months(value: str, unit: str) -> float:
+    n = float(value)
+    return n if unit.lower().startswith("mo") else n * 12
+
+
+def max_experience_months(text: str, require_context: bool = False) -> float | None:
+    """Largest experience requirement in months found in text, or None if none stated."""
+    found: list[float] = []
+    for m in _EXP_PATTERN.finditer(text or ""):
+        if require_context:
+            window = text[max(0, m.start() - _EXP_CONTEXT_WINDOW): m.end() + _EXP_CONTEXT_WINDOW]
+            if not _EXP_CONTEXT.search(window):
+                continue
+        low, high, unit = m.group(1), m.group(2), m.group(3)
+        found.append(_months(high or low, unit))
+    return max(found) if found else None
+
+
+def _job_experience_months(job: Job) -> float | None:
+    values = [
+        max_experience_months(job.title),
+        max_experience_months(job.experience_range),
+        max_experience_months(job.description_summary, require_context=True),
+    ]
+    present = [v for v in values if v is not None]
+    return max(present) if present else None
+
 
 def check_hard_blockers(job: Job, config: Config) -> list[str]:
     """Return list of hard-blocker reason strings. Empty means no blockers."""
     blockers: list[str] = []
     max_months = config.settings.filters.get("experience_months_max", 24)
 
-    text = " ".join([job.title, job.experience_range, job.description_summary])
-    matches = _EXP_PATTERN.findall(text)
-    if matches:
-        max_years = max(int(m) for m in matches)
-        if max_years * 12 > max_months:
-            blockers.append(f"experience >{max_months // 12}yr (found {max_years}yr requirement)")
+    months = _job_experience_months(job)
+    if months is not None and months > max_months:
+        blockers.append(
+            f"experience >{max_months / 12:g}yr (found {months / 12:g}yr requirement)"
+        )
+
+    if config.settings.filters.get("remote_requires_pakistan_eligible", True):
+        text = " ".join([job.title, job.location, job.description_summary])
+        m = _REGION_LOCK.search(text)
+        if m:
+            blockers.append(f"location/authorization excludes Pakistan ('{m.group(0).strip()}')")
 
     return blockers
 
@@ -49,13 +111,15 @@ def compute_pre_score(job: Job, config: Config) -> float:
     desc_lower = job.description_summary.lower()
     combined = f"{title_lower} {desc_lower} {job.key_skills.lower()}"
 
-    # Role match (25 pts)
-    role_hits = sum(1 for p in positioning if p.lower() in combined)
-    score += min(role_hits / max(len(positioning), 1) * 25, 25)
+    # Role match (25 pts): one matching target role is a full match; a generic tech title is half.
+    if any(_has_term(p, combined) for p in positioning):
+        score += 25
+    elif _GENERIC_TECH_TITLE.search(title_lower):
+        score += 12
 
-    # Skill match (35 pts)
-    skill_hits = sum(1 for s in all_skills if s in combined)
-    score += min(skill_hits / max(len(all_skills), 1) * 35, 35)
+    # Skill match (35 pts): a job rarely lists more than a few skills, so 4 distinct hits is full.
+    skill_hits = sum(1 for s in set(all_skills) if _has_term(s, combined))
+    score += min(skill_hits / _FULL_SKILL_HITS, 1.0) * 35
 
     # Location match (20 pts)
     loc_lower = job.location.lower()
@@ -74,17 +138,15 @@ def compute_pre_score(job: Job, config: Config) -> float:
 
     # Experience signal (15 pts)
     exp_text = f"{job.experience_range} {title_lower} {desc_lower}"
+    months = _job_experience_months(job)
     if _ENTRY_LEVEL_PATTERN.search(exp_text):
         score += 15
-    elif not _EXP_PATTERN.search(exp_text):
+    elif months is None:
         score += 10
-    else:
-        matches = _EXP_PATTERN.findall(exp_text)
-        max_yr = max(int(m) for m in matches) if matches else 0
-        if max_yr <= 2:
-            score += 12
-        elif max_yr <= 3:
-            score += 5
+    elif months <= 24:
+        score += 12
+    elif months <= 36:
+        score += 5
 
     # Freshness (5 pts)
     if job.posted_date:

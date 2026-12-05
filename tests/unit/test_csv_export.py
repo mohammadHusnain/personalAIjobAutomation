@@ -87,3 +87,19 @@ class TestCsvExport:
         jobs = [_make_job()]
         path = export_csv(jobs, tmp_path, filename="custom.csv")
         assert path.name == "custom.csv"
+
+
+class TestFormulaInjection:
+    """QA M5: untrusted job text must not become a live spreadsheet formula."""
+
+    def test_csv_neutralises_formula_prefixes(self, tmp_path):
+        import csv
+        from jobsearch.models import Job
+        job = Job(job_id="j1", dedup_key="k", company="=HYPERLINK(\"http://evil\")",
+                  title="+cmd|' /C calc'!A0", description_summary="@SUM(1+1)")
+        path = export_csv([job], tmp_path)
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            row = next(csv.DictReader(f))
+        assert row["company"].startswith("'=")
+        assert row["title"].startswith("'+")
+        assert row["description_summary"].startswith("'@")

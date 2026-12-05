@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from jobsearch.sources.base import SourceUnavailableError
+
 from jobsearch.sources.greenhouse import GreenhouseAdapter, _extract_boards
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
@@ -104,21 +106,21 @@ class TestGreenhouseAdapter:
         assert first.extra["greenhouse_id"] == 1001
         assert "Engineering" in first.extra["departments"]
 
-    def test_http_error_returns_empty(self):
+    def test_http_error_raises_unavailable(self):
         http = MagicMock()
         http.get = AsyncMock(side_effect=Exception("HTTP 404"))
         cfg = _make_config([
             {"name": "Arbisoft", "careers_url": "https://boards.greenhouse.io/arbisoft"},
         ])
         adapter = GreenhouseAdapter(http_client=http, config=cfg)
-        listings = asyncio.run(adapter.fetch())
-        assert listings == []
+        with pytest.raises(SourceUnavailableError):
+            asyncio.run(adapter.fetch())
 
-    def test_invalid_json_returns_empty(self):
+    def test_invalid_json_raises_unavailable(self):
         http = _make_http("not json at all")
         cfg = _make_config([
             {"name": "Arbisoft", "careers_url": "https://boards.greenhouse.io/arbisoft"},
         ])
         adapter = GreenhouseAdapter(http_client=http, config=cfg)
-        listings = asyncio.run(adapter.fetch())
-        assert listings == []
+        with pytest.raises(SourceUnavailableError):
+            asyncio.run(adapter.fetch())

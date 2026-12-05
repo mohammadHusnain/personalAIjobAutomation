@@ -8,9 +8,11 @@ import pytest
 
 from jobsearch.db import (
     get_evaluation,
+    get_job_id_by_dedup_key,
     insert_job,
     list_evaluations,
     list_ranked_jobs,
+    list_unevaluated_jobs,
     upsert_evaluation,
 )
 from jobsearch.models import Evaluation, FitBand, Job
@@ -158,6 +160,24 @@ class TestListEvaluations:
         assert len(evals) == 2
 
 
+class TestUnevaluatedAndLookup:
+    def test_list_unevaluated_excludes_evaluated(self, tmp_db):
+        insert_job(tmp_db, _make_job(job_id="j1", dedup_key="k1"))
+        insert_job(tmp_db, _make_job(job_id="j2", dedup_key="k2"))
+        upsert_evaluation(tmp_db, _make_eval(job_id="j1"))
+        assert [j.job_id for j in list_unevaluated_jobs(tmp_db)] == ["j2"]
+
+    def test_list_unevaluated_status_filter(self, tmp_db):
+        insert_job(tmp_db, _make_job(job_id="j1", dedup_key="k1", status="New"))
+        insert_job(tmp_db, _make_job(job_id="j2", dedup_key="k2", status="Shortlisted"))
+        assert [j.job_id for j in list_unevaluated_jobs(tmp_db, status="New")] == ["j1"]
+
+    def test_get_job_id_by_dedup_key(self, tmp_db):
+        insert_job(tmp_db, _make_job(job_id="j1", dedup_key="k1"))
+        assert get_job_id_by_dedup_key(tmp_db, "k1") == "j1"
+        assert get_job_id_by_dedup_key(tmp_db, "missing") is None
+
+
 # ---------------------------------------------------------------------------
 # list_ranked_jobs
 # ---------------------------------------------------------------------------
@@ -209,6 +229,13 @@ class TestListRankedJobs:
             upsert_evaluation(tmp_db, _make_eval(job_id=jid, total_score=50 + i * 10))
         results = list_ranked_jobs(tmp_db, limit=2)
         assert len(results) == 2
+
+    def test_excludes_inactive_by_default(self, tmp_db):
+        for i, status in enumerate(["New", "Ineligible", "Closed", "Withdrawn", "Duplicate"]):
+            insert_job(tmp_db, _make_job(job_id=f"j{i}", dedup_key=f"k{i}", status=status))
+            upsert_evaluation(tmp_db, _make_eval(job_id=f"j{i}", total_score=90 - i))
+        assert [j.job_id for j, _ in list_ranked_jobs(tmp_db)] == ["j0"]
+        assert len(list_ranked_jobs(tmp_db, include_inactive=True)) == 5
 
     def test_fields_correct(self, tmp_db):
         insert_job(tmp_db, _make_job(company="TestCorp", title="React Dev"))

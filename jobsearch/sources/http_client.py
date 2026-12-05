@@ -9,6 +9,8 @@ import logging
 import time
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.robotparser import RobotFileParser
 
 import httpx
 
@@ -117,15 +119,73 @@ class RateLimiter:
 
 
 # ---------------------------------------------------------------------------
-# HTTP client — wraps httpx with cache + rate limit
+# HTTP client — wraps httpx with cache + rate limit + robots.txt + one retry
 # ---------------------------------------------------------------------------
 
-class HttpClient:
-    """HTTP client that enforces caching and rate limiting."""
+class RobotsDisallowedError(PermissionError):
+    """robots.txt forbids fetching this URL, or robots.txt could not be read safely."""
 
-    def __init__(self, cache: ResponseCache, rate_limiter: RateLimiter):
+
+_RETRY_STATUSES = {429, 500, 502, 503, 504}
+_MAX_RETRY_AFTER = 30.0
+
+
+class HttpClient:
+    """HTTP client that enforces caching, rate limiting and robots.txt rules."""
+
+    def __init__(
+        self,
+        cache: ResponseCache,
+        rate_limiter: RateLimiter,
+        *,
+        respect_robots: bool = True,
+        max_retries: int = 1,
+        backoff_seconds: float = 2.0,
+    ):
         self.cache = cache
         self.rate_limiter = rate_limiter
+        self.respect_robots = respect_robots
+        self.max_retries = max_retries
+        self.backoff_seconds = backoff_seconds
+        self._robots: dict[str, RobotFileParser] = {}
+
+    async def _robots_parser(
+        self, client: httpx.AsyncClient, url: str, source_name: str, headers: dict[str, str],
+    ) -> RobotFileParser:
+        parts = urlsplit(url)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if origin in self._robots:
+            return self._robots[origin]
+
+        robots_url = f"{origin}/robots.txt"
+        body = self.cache.get(robots_url, category="company_pages")
+        if body is None:
+            await self.rate_limiter.acquire(source_name)
+            try:
+                resp = await client.get(robots_url, headers=headers, timeout=15.0)
+            except httpx.HTTPError as exc:
+                raise RobotsDisallowedError(
+                    f"robots.txt unreachable for {origin} ({exc.__class__.__name__}); skipping"
+                ) from exc
+            if resp.status_code >= 500:
+                raise RobotsDisallowedError(
+                    f"robots.txt returned {resp.status_code} for {origin}; skipping"
+                )
+            # RFC 9309: a 4xx robots.txt means no restrictions.
+            body = "" if resp.status_code >= 400 else resp.text
+            self.cache.put(robots_url, body, category="company_pages")
+
+        parser = RobotFileParser()
+        parser.parse(body.splitlines())
+        self._robots[origin] = parser
+        return parser
+
+    def _retry_delay(self, response: httpx.Response | None, attempt: int) -> float:
+        if response is not None:
+            retry_after = response.headers.get("Retry-After", "")
+            if retry_after.isdigit():
+                return min(float(retry_after), _MAX_RETRY_AFTER)
+        return self.backoff_seconds * (attempt + 1)
 
     async def get(
         self,
@@ -135,19 +195,37 @@ class HttpClient:
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
     ) -> str:
-        """GET a URL: check cache first, respect rate limits. Returns body text."""
+        """GET a URL: cache first, then robots.txt, rate limit, one retry. Returns body text."""
         cached = self.cache.get(url, category=cache_category)
         if cached is not None:
             return cached
-
-        await self.rate_limiter.acquire(source_name)
 
         all_headers = {"User-Agent": USER_AGENT}
         if headers:
             all_headers.update(headers)
 
-        async with httpx.AsyncClient(verify=True) as client:
-            response = await client.get(url, headers=all_headers, timeout=timeout)
+        async with httpx.AsyncClient(verify=True, follow_redirects=True) as client:
+            if self.respect_robots:
+                parser = await self._robots_parser(client, url, source_name, all_headers)
+                if not parser.can_fetch(USER_AGENT, url):
+                    raise RobotsDisallowedError(f"robots.txt disallows {url}")
+
+            response: httpx.Response | None = None
+            for attempt in range(self.max_retries + 1):
+                await self.rate_limiter.acquire(source_name)
+                try:
+                    response = await client.get(url, headers=all_headers, timeout=timeout)
+                except httpx.TransportError:
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(self._retry_delay(None, attempt))
+                        continue
+                    raise
+                if response.status_code in _RETRY_STATUSES and attempt < self.max_retries:
+                    await asyncio.sleep(self._retry_delay(response, attempt))
+                    continue
+                break
+
+            assert response is not None
             response.raise_for_status()
             body = response.text
 

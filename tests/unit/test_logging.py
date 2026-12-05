@@ -159,3 +159,18 @@ class TestSetupLogging:
             assert len(root.handlers) == count
         finally:
             root.handlers = old_handlers
+
+
+class TestRedactionRegressions:
+    """QA L1: the token after an auth scheme word must be redacted too."""
+
+    @pytest.mark.parametrize("msg,secret", [
+        ("Authorization: Bearer eyJhbGciOiJIUzI1", "eyJhbGciOiJIUzI1"),
+        ("authorization=Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("Header token: token abc123def", "abc123def"),
+    ])
+    def test_scheme_and_token_redacted(self, msg, secret):
+        f = SecretRedactionFilter()
+        record = logging.LogRecord("t", logging.INFO, "", 0, msg, (), None)
+        f.filter(record)
+        assert secret not in record.msg

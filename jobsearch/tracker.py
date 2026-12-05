@@ -76,6 +76,35 @@ VALID_TRANSITIONS: dict[str, set[str]] = {
 }
 
 
+# Only reachable through the approval gates in application.py (approve_pack / record_application).
+GATED_STATUSES: frozenset[str] = frozenset({
+    JobStatus.Approved.value,
+    JobStatus.Applied.value,
+    JobStatus.SubmissionUnconfirmed.value,
+})
+
+
+class GatedTransitionError(ValueError):
+    """Raised when a gated status is set outside its approval gate."""
+
+    def __init__(self, to_status: str) -> None:
+        self.to_status = to_status
+        hint = "review approve" if to_status == JobStatus.Approved.value else "record"
+        super().__init__(
+            f"'{to_status}' can only be set through the approval gate "
+            f"(use: python -m jobsearch {hint} --job ...)"
+        )
+
+
+def canonical_status(name: str) -> str | None:
+    """Return the canonical JobStatus value matching name case-insensitively, else None."""
+    wanted = name.strip().lower()
+    for status in JobStatus:
+        if status.value.lower() == wanted or status.name.lower() == wanted:
+            return status.value
+    return None
+
+
 class InvalidTransitionError(ValueError):
     """Raised when a status transition is not allowed by the state machine."""
 
@@ -100,6 +129,8 @@ def transition_job(
     job_id: str,
     to_status: str,
     note: str = "",
+    *,
+    via_gate: bool = False,
 ) -> None:
     """Validate and execute a status transition for a job."""
     job = get_job(conn, job_id)
@@ -108,6 +139,9 @@ def transition_job(
 
     if not validate_transition(job.status, to_status):
         raise InvalidTransitionError(job.status, to_status)
+
+    if to_status in GATED_STATUSES and not via_gate:
+        raise GatedTransitionError(to_status)
 
     update_job_status(conn, job_id, to_status, note=note)
 

@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from jobsearch.sources.base import SourceUnavailableError
+
 from jobsearch.sources.lever import LeverAdapter, _extract_slugs, _epoch_ms_to_iso
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
@@ -116,21 +118,21 @@ class TestLeverAdapter:
         listings = asyncio.run(adapter.fetch())
         assert listings[0].posted_date_raw != ""
 
-    def test_http_error_returns_empty(self):
+    def test_http_error_raises_unavailable(self):
         http = MagicMock()
         http.get = AsyncMock(side_effect=Exception("HTTP 404"))
         cfg = _make_config([
             {"name": "10Pearls", "careers_url": "https://jobs.lever.co/10pearls"},
         ])
         adapter = LeverAdapter(http_client=http, config=cfg)
-        listings = asyncio.run(adapter.fetch())
-        assert listings == []
+        with pytest.raises(SourceUnavailableError):
+            asyncio.run(adapter.fetch())
 
-    def test_invalid_json_returns_empty(self):
+    def test_invalid_json_raises_unavailable(self):
         http = _make_http("not json")
         cfg = _make_config([
             {"name": "10Pearls", "careers_url": "https://jobs.lever.co/10pearls"},
         ])
         adapter = LeverAdapter(http_client=http, config=cfg)
-        listings = asyncio.run(adapter.fetch())
-        assert listings == []
+        with pytest.raises(SourceUnavailableError):
+            asyncio.run(adapter.fetch())

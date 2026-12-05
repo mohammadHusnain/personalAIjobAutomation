@@ -1,13 +1,14 @@
 sources:
+  # Results are JavaScript-rendered (verified 2026-12-05); browse-only, prints manual search links.
   - name: rozee
     display_name: "Rozee.pk"
     source_type: pakistani_portal
-    access_method: public_pages
+    access_method: browse_only
     docs_url: "https://www.rozee.pk"
-    free_quota: "Respect rate limits; no API key required"
-    terms_attribution: "Public job listings; respect robots.txt"
+    free_quota: "Normal browsing only"
+    terms_attribution: "Public job listings; no internal API use"
     enabled: true
-    priority: 1
+    priority: 4
     fallback: browser_assisted
 
   - name: mustakbil
@@ -21,6 +22,8 @@ sources:
     priority: 1
     fallback: browser_assisted
 
+  # Disabled: www.jobee.pk was unreachable (connection timeout) on 2026-12-05.
+  # Re-enable after confirming the site is up; its page selectors are unverified.
   - name: jobee
     display_name: "Jobee.pk"
     source_type: pakistani_portal
@@ -28,7 +31,7 @@ sources:
     docs_url: "https://www.jobee.pk"
     free_quota: "Public pages where permitted"
     terms_attribution: "Capture original apply link"
-    enabled: true
+    enabled: false
     priority: 1
     fallback: manual
 
@@ -50,6 +53,17 @@ sources:
     docs_url: "https://github.com/lever/postings-api"
     free_quota: "Free public endpoints — no key"
     terms_attribution: "Public postings API"
+    enabled: true
+    priority: 3
+    fallback: null
+
+  - name: workable
+    display_name: "Workable (public job widgets)"
+    source_type: ats_public
+    access_method: free_api
+    docs_url: "https://apply.workable.com/robots.txt"
+    free_quota: "Free public widget endpoint — no key"
+    terms_attribution: "Public job widget API"
     enabled: true
     priority: 3
     fallback: null
@@ -76,19 +90,23 @@ sources:
     priority: 4
     fallback: manual
 
+# Supported automatic boards: boards.greenhouse.io/<token>, jobs.lever.co/<slug>,
+# apply.workable.com/<account>. Other careers pages are recorded for manual checking.
 company_career_pages:
   - name: "Systems Ltd"
     careers_url: ""
+  # boards.greenhouse.io/arbisoft returned 404 on 2026-12-05 — supply the correct board link.
   - name: "Arbisoft"
-    careers_url: "https://boards.greenhouse.io/arbisoft"
-    ats_type: "greenhouse"
+    careers_url: ""
+  # Own careers site (careers.netsoltech.com) — check manually.
   - name: "NETSOL Technologies"
     careers_url: ""
   - name: "Devsinc"
-    careers_url: ""
+    careers_url: "https://apply.workable.com/devsinc-17"
+    ats_type: "workable"
+  # jobs.lever.co/10pearls returned 404 on 2026-12-05 — supply the correct board link.
   - name: "10Pearls"
-    careers_url: "https://jobs.lever.co/10pearls"
-    ats_type: "lever"
+    careers_url: ""
+  # jobs.lever.co/venturedive returned 404 on 2026-12-05 — supply the correct board link.
   - name: "VentureDive"
-    careers_url: "https://jobs.lever.co/venturedive"
-    ats_type: "lever"
+    careers_url: ""

@@ -215,7 +215,8 @@ def approve_pack(
             f"Edit {pack_dir_for(config, job_id) / 'cover_note.md'} first."
         )
 
-    transition_job(conn, job_id, JobStatus.Approved.value, note=f"Approved: {note.strip()}")
+    transition_job(conn, job_id, JobStatus.Approved.value, note=f"Approved: {note.strip()}",
+                   via_gate=True)
     app = get_application(conn, job_id) or Application(job_id=job_id)
     app.approval_note = note.strip()
     app.approval_at = datetime.now(timezone.utc).isoformat()
@@ -272,7 +273,7 @@ def record_application(
         new_status = JobStatus.SubmissionUnconfirmed.value
         log_note = f"Reported submitted via {app.channel}; no confirmation yet"
 
-    transition_job(conn, job_id, new_status, note=log_note)
+    transition_job(conn, job_id, new_status, note=log_note, via_gate=True)
     app.status = new_status
     upsert_application(conn, app)
     return new_status

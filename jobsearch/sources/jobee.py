@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from bs4 import BeautifulSoup
 
-from .base import RawListing, SourceAdapter
+from .base import RawListing, SourceAdapter, describe_error
 from .registry import register
 
 if TYPE_CHECKING:
@@ -50,16 +50,21 @@ class JobeeAdapter(SourceAdapter):
 
     async def fetch(self) -> list[RawListing]:
         all_listings: list[RawListing] = []
+        failures: list[str] = []
         for query, city in self._queries:
             url = f"{_BASE_URL}/jobs?search={query}&location={city}"
             try:
                 body = await self._http.get(url, "jobee", cache_category="listings")
-                listings = self._parse(body)
-                all_listings.extend(listings)
-                logger.info("Jobee query '%s': found %d listings", query, len(listings))
-            except Exception:
+            except Exception as exc:
+                failures.append(f"query {query}: {describe_error(exc)}")
                 logger.warning("Jobee query '%s' failed", query, exc_info=True)
-        return all_listings
+                continue
+            listings = self._parse(body)
+            if not listings:
+                self._warn(f"0 job cards parsed for '{query}'; page layout may have changed")
+            all_listings.extend(listings)
+            logger.info("Jobee query '%s': found %d listings", query, len(listings))
+        return self._finish(all_listings, failures, attempted=len(self._queries))
 
     def _parse(self, html: str) -> list[RawListing]:
         soup = BeautifulSoup(html, "html.parser")

@@ -92,7 +92,7 @@ class TestEvalExport:
         run_cli("init", cwd=tmp_project)
         result = run_cli("eval", "export", cwd=tmp_project)
         assert result.returncode == 0
-        assert "No jobs" in result.stdout
+        assert "No unevaluated jobs" in result.stdout
 
 
 class TestEvalImport:
@@ -283,12 +283,73 @@ class TestReport:
         assert "daily|weekly" in result.stdout
 
 
+class TestSources:
+    def test_sources_lists_configured(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("sources", cwd=tmp_project)
+        assert result.returncode == 0
+        for name in ["mustakbil", "workable", "rozee", "jobee", "linkedin"]:
+            assert name in result.stdout
+        assert "browse_only" in result.stdout
+
+    def test_sources_test_help(self, tmp_project: Path):
+        result = run_cli("sources", "test", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--source" in result.stdout
+
+    def test_sources_test_browse_only_makes_no_requests(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("sources", "test", "--source", "linkedin", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "browse-only" in result.stdout
+
+
 class TestStubs:
-    @pytest.mark.parametrize("cmd", ["sources"])
-    def test_stub_commands(self, cmd: str, tmp_project: Path):
-        result = run_cli(cmd, cwd=tmp_project)
+    def test_profile_edit_stub(self, tmp_project: Path):
+        result = run_cli("profile", "edit", cwd=tmp_project)
         assert result.returncode == 0
         assert "not yet implemented" in result.stdout
+
+
+class TestTrackSetGate:
+    """QA C1 at the CLI boundary."""
+
+    def _seed(self, project: Path, status: str) -> None:
+        import sqlite3
+        conn = sqlite3.connect(project / "data" / "jobsearch.db")
+        conn.execute("INSERT INTO jobs (job_id, dedup_key, company, title, status) "
+                     "VALUES ('g1', 'k|g1', 'Acme', 'Dev', ?)", (status,))
+        conn.commit()
+        conn.close()
+
+    def test_cannot_approve_via_track_set(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        self._seed(tmp_project, "Preparing")
+        result = run_cli("track", "set", "--job", "g1", "--status", "approved", cwd=tmp_project)
+        assert result.returncode == 1
+        assert "approval gate" in result.stderr
+        assert "Preparing" in run_cli("track", "show", "--job", "g1", cwd=tmp_project).stdout
+
+    def test_cannot_mark_applied_via_track_set(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        self._seed(tmp_project, "Approved")
+        result = run_cli("track", "set", "--job", "g1", "--status", "Applied", cwd=tmp_project)
+        assert result.returncode == 1
+        assert "record" in result.stderr
+
+    def test_unknown_status_rejected(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        self._seed(tmp_project, "New")
+        result = run_cli("track", "set", "--job", "g1", "--status", "Hired", cwd=tmp_project)
+        assert result.returncode == 1
+        assert "Unknown status" in result.stderr
+
+    def test_case_insensitive_status(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        self._seed(tmp_project, "New")
+        result = run_cli("track", "set", "--job", "g1", "--status", "shortlisted", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "Shortlisted" in result.stdout
 
 
 class TestHelp:

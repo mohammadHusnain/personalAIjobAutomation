@@ -177,3 +177,50 @@ class TestRunDiscovery:
         assert result.total_errors == 1
         assert "fake" in result.errors[0]
         conn.close()
+
+
+class TestCrossSourceMerge:
+    """QA M1: duplicates from a second source keep that source's URL."""
+
+    def _run(self, tmp_path, adapters, dry_run=False):
+        cfg = _make_config(tmp_path)
+        conn = get_connection(tmp_path / "test.db")
+        migrate(conn)
+        with patch("jobsearch.discovery._ensure_registered"), \
+             patch("jobsearch.discovery.get_enabled_adapters", return_value=adapters):
+            result = asyncio.run(run_discovery(cfg, conn, dry_run=dry_run))
+        return conn, result
+
+    def test_second_source_ref_merged(self, tmp_path):
+        a = _make_raw(source="mustakbil", company="Systems Pvt Ltd", location="LHR")
+        b = _make_raw(source="workable", company="Systems Ltd", location="Lahore")
+        b.url = "https://apply.workable.com/j/ABC"
+        conn, result = self._run(tmp_path, [
+            _make_mock_adapter("mustakbil", [a]), _make_mock_adapter("workable", [b]),
+        ])
+        assert result.total_new == 1
+        assert result.total_duplicate == 1
+        refs = conn.execute("SELECT source, source_url FROM job_sources").fetchall()
+        assert {r["source"] for r in refs} == {"mustakbil", "workable"}
+        conn.close()
+
+    def test_dry_run_dedups_within_run(self, tmp_path):
+        a = _make_raw(source="s1")
+        b = _make_raw(source="s2")
+        conn, result = self._run(tmp_path, [
+            _make_mock_adapter("s1", [a]), _make_mock_adapter("s2", [b]),
+        ], dry_run=True)
+        assert result.total_new == 1
+        assert result.total_duplicate == 1
+        assert count_jobs(conn) == 0
+        conn.close()
+
+    def test_rerun_is_idempotent(self, tmp_path):
+        raws = [_make_raw(title=f"Role {i}") for i in range(5)]
+        conn, first = self._run(tmp_path, [_make_mock_adapter("s", raws)])
+        conn.close()
+        conn, second = self._run(tmp_path, [_make_mock_adapter("s", raws)])
+        assert first.total_new == 5
+        assert second.total_new == 0 and second.total_duplicate == 5
+        assert count_jobs(conn) == 5
+        conn.close()

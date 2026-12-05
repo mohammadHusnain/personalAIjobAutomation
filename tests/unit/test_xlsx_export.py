@@ -92,3 +92,17 @@ class TestXlsxExport:
         wb = load_workbook(path)
         ws = wb.active
         assert ws.max_row == 1  # header only
+
+
+class TestFormulaInjection:
+    """QA M5: openpyxl turns '=...' strings into formulas unless neutralised."""
+
+    def test_xlsx_cells_are_not_formulas(self, tmp_path):
+        from openpyxl import load_workbook
+        from jobsearch.models import Job
+        job = Job(job_id="j1", dedup_key="k", company="=1+1", title="-2+3")
+        path = export_xlsx([job], tmp_path)
+        ws = load_workbook(path).active
+        for cell in ws[2]:
+            assert cell.data_type != "f", cell.value
+        assert ws["B2"].value == "'=1+1"

@@ -44,6 +44,25 @@ class SourceAdapter(abc.ABC):
         """Fetch listings from the source. Uses shared HttpClient for cache + rate limit."""
         ...
 
+    def _warn(self, message: str) -> None:
+        if not hasattr(self, "_warnings"):
+            self._warnings: list[str] = []
+        self._warnings.append(message)
+
+    def take_warnings(self) -> list[str]:
+        """Return and clear partial-failure warnings collected during fetch()."""
+        warnings = getattr(self, "_warnings", [])
+        self._warnings = []
+        return warnings
+
+    def _finish(self, listings: list[RawListing], failures: list[str], attempted: int) -> list[RawListing]:
+        """Raise if every request failed; otherwise record partial failures as warnings."""
+        if attempted and len(failures) >= attempted:
+            raise SourceUnavailableError(self.name, "; ".join(failures[:3]))
+        for f in failures:
+            self._warn(f)
+        return listings
+
 
 class SourceUnavailableError(Exception):
     """Raised when a source cannot be reached or returns unexpected data."""
@@ -52,3 +71,9 @@ class SourceUnavailableError(Exception):
         self.source_name = source_name
         self.reason = reason
         super().__init__(f"Source '{source_name}' unavailable: {reason}")
+
+
+def describe_error(exc: BaseException) -> str:
+    """Short, secret-free description of a fetch failure for user-facing reports."""
+    text = str(exc).splitlines()[0] if str(exc) else ""
+    return f"{exc.__class__.__name__}: {text}"[:200]

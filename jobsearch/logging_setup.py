@@ -12,7 +12,7 @@ from pathlib import Path
 SECRET_PATTERNS = re.compile(
     r"(?i)"
     r"(?:api[_-]?key|token|secret|password|authorization|bearer|credential)"
-    r"[\s:=]+\S+",
+    r"[\s:=]+(?:(?:bearer|basic|token)\s+)?\S+",
 )
 
 

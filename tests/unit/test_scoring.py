@@ -121,6 +121,79 @@ class TestCheckHardBlockers:
         assert "5yr" in blockers[0]
 
 
+class TestExperienceParsingRegressions:
+    """QA H5: decimals, 'X to Y' ranges, and description context."""
+
+    def test_decimal_years_within_limit_not_blocked(self):
+        job = _make_job(experience_range="1.5 years")
+        assert check_hard_blockers(job, _make_config()) == []
+
+    def test_decimal_years_over_limit_blocked(self):
+        job = _make_job(experience_range="2.5 years")
+        assert len(check_hard_blockers(job, _make_config())) == 1
+
+    def test_to_range_uses_upper_bound(self):
+        job = _make_job(experience_range="2 to 4 years")
+        blockers = check_hard_blockers(job, _make_config())
+        assert len(blockers) == 1
+        assert "4yr" in blockers[0]
+
+    def test_en_dash_range(self):
+        job = _make_job(experience_range="1–3 years")
+        assert len(check_hard_blockers(job, _make_config())) == 1
+
+    def test_company_age_in_description_not_blocking(self):
+        job = _make_job(description_summary=(
+            "We are a software house founded 15 years ago with offices in Lahore. "
+            "Looking for a React developer."))
+        assert check_hard_blockers(job, _make_config()) == []
+
+    def test_description_requirement_with_context_blocks(self):
+        job = _make_job(description_summary="Requires 4+ years of professional React work.")
+        assert len(check_hard_blockers(job, _make_config())) == 1
+
+    def test_months_requirement(self):
+        assert check_hard_blockers(_make_job(experience_range="6 months"), _make_config()) == []
+        assert len(check_hard_blockers(_make_job(experience_range="36 months"),
+                                       _make_config())) == 1
+
+    def test_version_number_not_years(self):
+        job = _make_job(description_summary="Experience with React 18 and Node 20 required.")
+        assert check_hard_blockers(job, _make_config()) == []
+
+
+class TestRegionLockBlocker:
+    """QA H8: international remote roles that exclude Pakistan."""
+
+    @pytest.mark.parametrize("text", [
+        "Remote (US only)",
+        "This role is USA only.",
+        "Candidates must be based in the United States.",
+        "You must be located in Europe.",
+        "Must be legally authorized to work in the UK.",
+        "EU residents only",
+    ])
+    def test_blocked(self, text):
+        job = _make_job(location="Remote", description_summary=text)
+        blockers = check_hard_blockers(job, _make_config())
+        assert any("excludes Pakistan" in b for b in blockers), text
+
+    @pytest.mark.parametrize("text", [
+        "Contact us only through the careers portal.",
+        "Remote, open to candidates in Pakistan and the Middle East.",
+        "We serve clients in the US and Europe from our Lahore office.",
+    ])
+    def test_not_blocked(self, text):
+        job = _make_job(location="Remote", description_summary=text)
+        assert check_hard_blockers(job, _make_config()) == []
+
+    def test_flag_disables_check(self):
+        cfg = _make_config()
+        cfg.settings.filters["remote_requires_pakistan_eligible"] = False
+        job = _make_job(location="Remote", description_summary="US only")
+        assert check_hard_blockers(job, cfg) == []
+
+
 # ---------------------------------------------------------------------------
 # compute_pre_score
 # ---------------------------------------------------------------------------
@@ -313,3 +386,27 @@ class TestComputeWeightedTotal:
                            location=10, seniority=10, freshness=5, company_quality=5)
         result = compute_weighted_total(dims, w)
         assert result == 50.0
+
+
+class TestPreScoreDiscrimination:
+    """QA M11: pre-score must separate a real fit from an unrelated job in the same city."""
+
+    def test_fit_vs_unrelated_same_city(self):
+        cfg = _make_config()
+        fit = _make_job(title="Junior Software Engineer", location="Lahore",
+                        description_summary="React, Node.js and MongoDB. Fresh graduates welcome.")
+        unrelated = _make_job(title="Accountant", location="Lahore",
+                              description_summary="Bookkeeping and tax filing.")
+        assert compute_pre_score(fit, cfg) - compute_pre_score(unrelated, cfg) >= 30
+
+    def test_skill_terms_match_whole_words_only(self):
+        cfg = _make_config(skills={"tools": ["RAG", "Express"]})
+        noisy = _make_job(title="Clerk", description_summary="Average storage, expressive writing.")
+        real = _make_job(title="Clerk", description_summary="Build RAG with Express.")
+        assert compute_pre_score(real, cfg) > compute_pre_score(noisy, cfg)
+
+    def test_dotted_skill_names_match(self):
+        cfg = _make_config(skills={"frontend": ["Next.js", "Node.js"]})
+        job = _make_job(title="Clerk", description_summary="Next.js and Node.js required")
+        none = _make_job(title="Clerk", description_summary="nothing relevant")
+        assert compute_pre_score(job, cfg) > compute_pre_score(none, cfg)

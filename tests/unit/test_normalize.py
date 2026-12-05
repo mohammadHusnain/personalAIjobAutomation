@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from jobsearch.sources.normalize import (
     display_company,
     display_title,
@@ -168,3 +170,18 @@ class TestSanitizeDescription:
 
     def test_empty(self):
         assert sanitize_description("") == ""
+
+
+class TestNormalizeLocationWordBoundaries:
+    """QA H6: aliases must match whole words, not substrings of foreign places."""
+
+    @pytest.mark.parametrize("raw", ["Lisbon, Portugal", "Wisbech, UK", "Nakhichevan"])
+    def test_foreign_places_not_mapped(self, raw):
+        assert normalize_location(raw) == raw
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("LHR", "Lahore"), ("Gulberg, Lahore", "Lahore"), ("ISB / RWP", "Islamabad"),
+        ("Remote - Pakistan", "Pakistan"), ("Karachi, Sindh", "Karachi"),
+    ])
+    def test_pakistani_aliases_still_mapped(self, raw, expected):
+        assert normalize_location(raw) == expected

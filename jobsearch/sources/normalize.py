@@ -81,7 +81,7 @@ def normalize_location(raw: str) -> str:
     s = re.sub(r"\s+", " ", s)
     lower = s.lower()
     for alias, canonical in _LOCATION_ALIASES.items():
-        if alias in lower:
+        if re.search(rf"\b{alias}\b", lower):
             return canonical
     if not s:
         return "Unknown"

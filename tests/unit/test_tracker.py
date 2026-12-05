@@ -7,8 +7,11 @@ import pytest
 from jobsearch.db import get_job, get_status_log, insert_job
 from jobsearch.models import Job, JobStatus
 from jobsearch.tracker import (
+    GATED_STATUSES,
+    GatedTransitionError,
     InvalidTransitionError,
     VALID_TRANSITIONS,
+    canonical_status,
     get_job_with_history,
     list_follow_ups,
     transition_job,
@@ -151,7 +154,7 @@ class TestTransitionJob:
         insert_job(tmp_db, _make_job())
         transition_job(tmp_db, "j1", "Shortlisted")
         transition_job(tmp_db, "j1", "Preparing")
-        transition_job(tmp_db, "j1", "Approved")
+        transition_job(tmp_db, "j1", "Approved", via_gate=True)
         job = get_job(tmp_db, "j1")
         assert job.status == "Approved"
         log = get_status_log(tmp_db, "j1")
@@ -162,6 +165,62 @@ class TestTransitionJob:
         with pytest.raises(InvalidTransitionError) as exc_info:
             transition_job(tmp_db, "j1", "Offer")
         assert "Allowed:" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# Approval gates cannot be bypassed through manual transitions
+# ---------------------------------------------------------------------------
+
+class TestGatedTransitions:
+    def _to(self, conn, status):
+        insert_job(conn, _make_job())
+        path = {"Preparing": ["Shortlisted", "Preparing"]}[status]
+        for s in path:
+            transition_job(conn, "j1", s)
+
+    @pytest.mark.parametrize("target", ["Approved"])
+    def test_manual_approve_blocked(self, tmp_db, target):
+        self._to(tmp_db, "Preparing")
+        with pytest.raises(GatedTransitionError, match="review approve"):
+            transition_job(tmp_db, "j1", target)
+        assert get_job(tmp_db, "j1").status == "Preparing"
+        assert len(get_status_log(tmp_db, "j1")) == 2
+
+    @pytest.mark.parametrize("target", ["Applied", "Submission unconfirmed"])
+    def test_manual_applied_blocked(self, tmp_db, target):
+        self._to(tmp_db, "Preparing")
+        transition_job(tmp_db, "j1", "Approved", via_gate=True)
+        with pytest.raises(GatedTransitionError, match="record"):
+            transition_job(tmp_db, "j1", target)
+        assert get_job(tmp_db, "j1").status == "Approved"
+
+    def test_gated_statuses_set(self):
+        assert GATED_STATUSES == {"Approved", "Applied", "Submission unconfirmed"}
+
+    def test_invalid_transition_reported_before_gate(self, tmp_db):
+        insert_job(tmp_db, _make_job())
+        with pytest.raises(InvalidTransitionError):
+            transition_job(tmp_db, "j1", "Applied")
+
+    def test_ungated_targets_still_free(self, tmp_db):
+        self._to(tmp_db, "Preparing")
+        transition_job(tmp_db, "j1", "Withdrawn")
+        assert get_job(tmp_db, "j1").status == "Withdrawn"
+
+
+class TestCanonicalStatus:
+    @pytest.mark.parametrize("raw,expected", [
+        ("shortlisted", "Shortlisted"),
+        ("  NEW ", "New"),
+        ("follow-up due", "Follow-up Due"),
+        ("FollowUpDue", "Follow-up Due"),
+        ("submission unconfirmed", "Submission unconfirmed"),
+    ])
+    def test_matches(self, raw, expected):
+        assert canonical_status(raw) == expected
+
+    def test_unknown(self):
+        assert canonical_status("Hired") is None
 
 
 # ---------------------------------------------------------------------------
@@ -202,8 +261,8 @@ class TestListFollowUps:
         # Move j1 through the pipeline to Follow-up Due
         transition_job(tmp_db, "j1", "Shortlisted")
         transition_job(tmp_db, "j1", "Preparing")
-        transition_job(tmp_db, "j1", "Approved")
-        transition_job(tmp_db, "j1", "Applied")
+        transition_job(tmp_db, "j1", "Approved", via_gate=True)
+        transition_job(tmp_db, "j1", "Applied", via_gate=True)
         transition_job(tmp_db, "j1", "Follow-up Due")
         # j2 stays New
         follow_ups = list_follow_ups(tmp_db)
@@ -221,7 +280,7 @@ class TestListFollowUps:
             insert_job(tmp_db, _make_job(job_id=jid, dedup_key=f"k{i}"))
             transition_job(tmp_db, jid, "Shortlisted")
             transition_job(tmp_db, jid, "Preparing")
-            transition_job(tmp_db, jid, "Approved")
-            transition_job(tmp_db, jid, "Applied")
+            transition_job(tmp_db, jid, "Approved", via_gate=True)
+            transition_job(tmp_db, jid, "Applied", via_gate=True)
             transition_job(tmp_db, jid, "Follow-up Due")
         assert len(list_follow_ups(tmp_db, limit=3)) == 3

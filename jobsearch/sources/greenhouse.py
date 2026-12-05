@@ -7,7 +7,7 @@ import logging
 import re
 from typing import TYPE_CHECKING
 
-from .base import RawListing, SourceAdapter
+from .base import RawListing, SourceAdapter, describe_error
 from .registry import register
 
 if TYPE_CHECKING:
@@ -52,6 +52,7 @@ class GreenhouseAdapter(SourceAdapter):
 
     async def fetch(self) -> list[RawListing]:
         all_listings: list[RawListing] = []
+        failures: list[str] = []
         for company_name, token in self._boards:
             url = _API_URL.format(token=token)
             try:
@@ -84,9 +85,10 @@ class GreenhouseAdapter(SourceAdapter):
                 logger.info(
                     "Greenhouse board '%s': fetched %d jobs", token, len(jobs)
                 )
-            except Exception:
+            except Exception as exc:
+                failures.append(f"board {token} ({company_name}): {describe_error(exc)}")
                 logger.warning(
                     "Greenhouse board '%s' (%s) failed",
                     token, company_name, exc_info=True,
                 )
-        return all_listings
+        return self._finish(all_listings, failures, attempted=len(self._boards))

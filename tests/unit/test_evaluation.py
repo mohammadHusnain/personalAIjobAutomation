@@ -15,6 +15,7 @@ from jobsearch.evaluation import (
     _DIMENSIONS,
     export_eval_batch,
     import_eval_results,
+    parse_eval_text,
     validate_eval_response,
 )
 from jobsearch.models import Evaluation, FitBand, Job, JobStatus
@@ -204,6 +205,40 @@ class TestValidateEvalResponse:
         resp[0]["bonus_field"] = "whatever"
         assert validate_eval_response(resp) == []
 
+    def test_bool_score_rejected(self):
+        resp = _make_valid_response(["j1"])
+        resp[0]["role_fit"] = True
+        assert any("numeric" in e for e in validate_eval_response(resp))
+
+    def test_duplicate_job_id_rejected(self):
+        resp = _make_valid_response(["j1", "j1"])
+        assert any("duplicate" in e for e in validate_eval_response(resp))
+
+    def test_non_string_job_id_rejected(self):
+        resp = _make_valid_response(["j1"])
+        resp[0]["job_id"] = 123
+        assert any("job_id" in e for e in validate_eval_response(resp))
+
+    def test_non_text_field_rejected(self):
+        resp = _make_valid_response(["j1"])
+        resp[0]["missing_requirements"] = 42
+        assert any("missing_requirements" in e for e in validate_eval_response(resp))
+
+
+class TestParseEvalText:
+    def test_plain_json(self):
+        assert parse_eval_text('[{"a": 1}]') == [{"a": 1}]
+
+    def test_fenced_json(self):
+        assert parse_eval_text('```json\n[{"a": 1}]\n```') == [{"a": 1}]
+
+    def test_fenced_without_language(self):
+        assert parse_eval_text('```\n[]\n```\n') == []
+
+    def test_garbage_raises(self):
+        with pytest.raises(json.JSONDecodeError):
+            parse_eval_text("Here are the scores: ...")
+
 
 # ---------------------------------------------------------------------------
 # import_eval_results
@@ -302,6 +337,45 @@ class TestImportEvalResults:
         resp = _make_valid_response(["j0", "j1", "j2"])
         result = import_eval_results(tmp_db, resp, _make_config())
         assert result.imported == 3
+
+    def test_hard_blocked_job_forced_to_skip_band(self, tmp_db):
+        insert_job(tmp_db, _make_job(experience_range="5 years"))
+        resp = _make_valid_response(["j1"])
+        for dim in _DIMENSIONS:
+            resp[0][dim] = 100
+        import_eval_results(tmp_db, resp, _make_config())
+        ev = get_evaluation(tmp_db, "j1")
+        assert ev.total_score == 100.0
+        assert ev.fit_band == FitBand.SKIP.value
+
+    def test_claude_only_blocker_forces_skip_band(self, tmp_db):
+        insert_job(tmp_db, _make_job())
+        resp = _make_valid_response(["j1"])
+        resp[0]["hard_blockers"] = "requires US citizenship"
+        import_eval_results(tmp_db, resp, _make_config())
+        assert get_evaluation(tmp_db, "j1").fit_band == FitBand.SKIP.value
+
+    def test_list_valued_text_fields_accepted(self, tmp_db):
+        insert_job(tmp_db, _make_job())
+        resp = _make_valid_response(["j1"])
+        resp[0]["hard_blockers"] = []
+        resp[0]["missing_requirements"] = ["AWS", "Docker"]
+        resp[0]["rationale"] = ["Strong React", "Lahore based"]
+        result = import_eval_results(tmp_db, resp, _make_config())
+        assert result.imported == 1
+        ev = get_evaluation(tmp_db, "j1")
+        assert ev.missing_requirements == "AWS; Docker"
+        assert ev.hard_blockers == ""
+
+    def test_invalid_entry_imports_nothing(self, tmp_db):
+        insert_job(tmp_db, _make_job("j1"))
+        insert_job(tmp_db, _make_job("j2", dedup_key="test|dev|k2"))
+        resp = _make_valid_response(["j1", "j2"])
+        resp[1]["rationale"] = {"bad": "object"}
+        result = import_eval_results(tmp_db, resp, _make_config())
+        assert result.imported == 0
+        assert result.messages
+        assert get_evaluation(tmp_db, "j1") is None
 
     def test_no_blocker_keeps_new_status(self, tmp_db):
         insert_job(tmp_db, _make_job(experience_range="0-1 years"))

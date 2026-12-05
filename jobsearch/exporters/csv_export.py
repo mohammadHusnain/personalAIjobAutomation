@@ -17,7 +17,7 @@ def export_csv(
     filename: str | None = None,
 ) -> Path:
     """Export jobs to a CSV file. Returns the path to the written file."""
-    from jobsearch.exporters import EXPORT_COLUMNS
+    from jobsearch.exporters import EXPORT_COLUMNS, safe_cell
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -31,6 +31,6 @@ def export_csv(
         writer = csv.DictWriter(f, fieldnames=EXPORT_COLUMNS, extrasaction="ignore")
         writer.writeheader()
         for job in jobs:
-            writer.writerow(job.to_dict())
+            writer.writerow({k: safe_cell(v) for k, v in job.to_dict().items()})
 
     return path
