@@ -3,13 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import logging
 import sys
 from pathlib import Path
 
 from .config import ConfigError, load_config
-from .db import get_connection, migrate, schema_version, table_exists, count_jobs
+from .db import (
+    get_company, get_connection, list_companies, list_jobs, list_ranked_jobs,
+    migrate, schema_version, table_exists, count_jobs, upsert_company,
+)
+from .application import (
+    ApprovalError, approve_pack, build_pack, cover_note_ready, list_review_queue,
+    mark_due_follow_ups, record_application,
+)
+from .discovery import run_discovery
+from .evaluation import export_eval_batch, import_eval_results
+from .exporters import export_csv, export_xlsx
 from .logging_setup import setup_logging
+from .models import Company, JobStatus
+from .reporting import build_daily_report, build_weekly_report, write_report
+from .tracker import (
+    InvalidTransitionError, get_job_with_history, list_follow_ups, transition_job,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +44,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     cfg = load_config(Path.cwd())
     setup_logging(cfg.logs_dir)
 
-    for d in [cfg.db_path.parent, cfg.cache_dir, cfg.exports_dir, cfg.reports_dir, cfg.logs_dir]:
+    for d in [cfg.db_path.parent, cfg.cache_dir, cfg.exports_dir, cfg.reports_dir,
+              cfg.packs_dir, cfg.logs_dir]:
         d.mkdir(parents=True, exist_ok=True)
 
     conn = get_connection(cfg.db_path)
@@ -41,7 +59,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"  DB:      {cfg.db_path}")
     print(f"  Schema:  v{ver}")
     print(f"  Sources: {source_count} registered")
-    print(f"  Dirs:    data/cache, data/exports, data/reports, data/logs")
+    print(f"  Dirs:    data/cache, data/exports, data/reports, data/packs, data/logs")
     logger.info("init completed: schema v%d, %d sources", ver, source_count)
     return 0
 
@@ -122,6 +140,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ("cache", cfg.cache_dir),
         ("exports", cfg.exports_dir),
         ("reports", cfg.reports_dir),
+        ("packs", cfg.packs_dir),
         ("logs", cfg.logs_dir),
     ]:
         if path.exists():
@@ -181,6 +200,446 @@ def cmd_profile_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+
+    status = getattr(args, "status", None)
+    limit = getattr(args, "limit", 500)
+    fmt = getattr(args, "format", "both")
+
+    jobs = list_jobs(conn, status=status, limit=limit)
+    conn.close()
+
+    if not jobs:
+        print("No jobs to export.")
+        return 0
+
+    cfg.exports_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+
+    if fmt in ("csv", "both"):
+        p = export_csv(jobs, cfg.exports_dir)
+        paths.append(p)
+        print(f"  CSV:  {p}")
+
+    if fmt in ("xlsx", "both"):
+        p = export_xlsx(jobs, cfg.exports_dir)
+        paths.append(p)
+        print(f"  XLSX: {p}")
+
+    print(f"\nExported {len(jobs)} jobs.")
+    logger.info("export completed: %d jobs, format=%s", len(jobs), fmt)
+    return 0
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    cfg.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+
+    source_filter = getattr(args, "source", None)
+    dry_run = getattr(args, "dry_run", False)
+
+    result = asyncio.run(run_discovery(cfg, conn, source_filter=source_filter, dry_run=dry_run))
+    conn.close()
+
+    if dry_run:
+        print("[DRY RUN] No changes written to DB.\n")
+
+    print("Discovery Results")
+    print("=" * 40)
+    for src, count in result.source_counts.items():
+        print(f"  {src}: {count} listings")
+    print(f"\n  Total fetched:    {result.total_fetched}")
+    print(f"  New jobs:         {result.total_new}")
+    print(f"  Duplicates:       {result.total_duplicate}")
+    if result.total_errors:
+        print(f"  Errors:           {result.total_errors}")
+        for err in result.errors:
+            print(f"    - {err}")
+
+    if result.new_jobs:
+        print(f"\nNew jobs (showing up to 10):")
+        for job in result.new_jobs[:10]:
+            print(f"  [{job.job_id}] {job.company} — {job.title} ({job.location})")
+
+    logger.info(
+        "discover completed: %d fetched, %d new, %d dups, %d errors",
+        result.total_fetched, result.total_new, result.total_duplicate, result.total_errors,
+    )
+    return 0
+
+
+def cmd_eval_export(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+
+    status = getattr(args, "status", "New")
+    limit = getattr(args, "limit", 20)
+
+    jobs = list_jobs(conn, status=status, limit=limit)
+    conn.close()
+
+    if not jobs:
+        print(f"No jobs with status '{status}' to export for evaluation.")
+        return 0
+
+    path = export_eval_batch(jobs, cfg, cfg.exports_dir)
+    print(f"Exported {len(jobs)} jobs for evaluation:")
+    print(f"  File: {path}")
+    print()
+    print("Next steps:")
+    print("  1. Open this JSON file")
+    print("  2. Paste contents into a Claude chat with the scoring rubric")
+    print("  3. Save Claude's JSON response to a file")
+    print("  4. Run: python -m jobsearch eval import --file <response.json>")
+    logger.info("eval export: %d jobs to %s", len(jobs), path)
+    return 0
+
+
+def cmd_eval_import(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    file_path = Path(getattr(args, "file", ""))
+    if not file_path.exists():
+        print(f"File not found: {file_path}", file=sys.stderr)
+        return 1
+
+    try:
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        print(f"Invalid JSON: {e}", file=sys.stderr)
+        return 1
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+    result = import_eval_results(conn, data, cfg)
+    conn.close()
+
+    print("Evaluation Import Results")
+    print("=" * 35)
+    print(f"  Imported:     {result.imported}")
+    print(f"  Skipped:      {result.skipped}")
+    print(f"  Hard blocked: {result.hard_blocked}")
+    if result.errors:
+        print(f"  Errors:       {result.errors}")
+    logger.info(
+        "eval import: %d imported, %d skipped, %d blocked, %d errors",
+        result.imported, result.skipped, result.hard_blocked, result.errors,
+    )
+    return 0
+
+
+def cmd_rank(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+
+    band = getattr(args, "band", None)
+    limit = getattr(args, "limit", 20)
+    results = list_ranked_jobs(conn, fit_band=band, limit=limit)
+    conn.close()
+
+    if not results:
+        print("No evaluated jobs found." + (f" (band filter: {band})" if band else ""))
+        return 0
+
+    print(f"{'#':>3}  {'Score':>5}  {'Band':<20}  {'Company':<20}  {'Title':<30}  {'Location'}")
+    print("-" * 110)
+    for i, (job, ev) in enumerate(results, 1):
+        print(
+            f"{i:>3}  {ev.total_score:>5.1f}  {ev.fit_band:<20}  "
+            f"{job.company[:20]:<20}  {job.title[:30]:<30}  {job.location}"
+        )
+    print(f"\nShowing {len(results)} evaluated jobs.")
+    return 0
+
+
+def cmd_research_add(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+
+    company = Company(
+        company=args.company,
+        website=getattr(args, "website", "") or "",
+        careers_url=getattr(args, "careers_url", "") or "",
+        ats_type=getattr(args, "ats_type", "") or "",
+        location=getattr(args, "location", "") or "",
+        product_industry=getattr(args, "industry", "") or "",
+        research_notes=getattr(args, "notes", "") or "",
+    )
+    upsert_company(conn, company)
+    conn.close()
+
+    print(f"Saved company: {args.company}")
+    logger.info("research add: %s", args.company)
+    return 0
+
+
+def cmd_research_show(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+    c = get_company(conn, args.company)
+    conn.close()
+
+    if c is None:
+        print(f"Company not found: {args.company}")
+        return 1
+
+    print(f"=== {c.company} ===")
+    print(f"  Website:    {c.website or '(none)'}")
+    print(f"  Careers:    {c.careers_url or '(none)'}")
+    print(f"  ATS:        {c.ats_type or '(none)'}")
+    print(f"  Location:   {c.location or '(none)'}")
+    print(f"  Industry:   {c.product_industry or '(none)'}")
+    print(f"  Checked:    {c.careers_checked_date or '(never)'}")
+    print(f"  Contact:    {c.public_contact or '(none)'}")
+    if c.research_notes:
+        print(f"  Notes:      {c.research_notes}")
+    return 0
+
+
+def cmd_research_list(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+    limit = getattr(args, "limit", 50)
+    companies = list_companies(conn, limit=limit)
+    conn.close()
+
+    if not companies:
+        print("No companies recorded yet.")
+        return 0
+
+    print(f"{'Company':<25}  {'Industry':<15}  {'Location':<15}  {'ATS'}")
+    print("-" * 70)
+    for c in companies:
+        print(
+            f"{c.company[:25]:<25}  {c.product_industry[:15]:<15}  "
+            f"{c.location[:15]:<15}  {c.ats_type}"
+        )
+    print(f"\n{len(companies)} companies.")
+    return 0
+
+
+def cmd_track_set(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+
+    try:
+        transition_job(conn, args.job, args.status, note=getattr(args, "note", "") or "")
+    except InvalidTransitionError as e:
+        print(f"Invalid transition: {e}", file=sys.stderr)
+        conn.close()
+        return 1
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        conn.close()
+        return 1
+
+    conn.close()
+    print(f"Job {args.job} -> {args.status}")
+    logger.info("track set: %s -> %s", args.job, args.status)
+    return 0
+
+
+def cmd_track_show(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+    result = get_job_with_history(conn, args.job)
+    conn.close()
+
+    if result is None:
+        print(f"Job not found: {args.job}")
+        return 1
+
+    job, history = result
+    print(f"=== {job.company} — {job.title} ===")
+    print(f"  ID:       {job.job_id}")
+    print(f"  Status:   {job.status}")
+    print(f"  Location: {job.location}")
+    if job.source_url:
+        print(f"  URL:      {job.source_url}")
+
+    if history:
+        print(f"\n  Status History:")
+        for entry in history:
+            note_part = f"  ({entry.note})" if entry.note else ""
+            print(f"    {entry.at[:19]}  {entry.from_status} -> {entry.to_status}{note_part}")
+    else:
+        print("\n  No status changes recorded.")
+    return 0
+
+
+def cmd_track_follow_ups(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+    limit = getattr(args, "limit", 20)
+    newly_due = mark_due_follow_ups(conn)
+    jobs = list_follow_ups(conn, limit=limit)
+    conn.close()
+
+    if newly_due:
+        print(f"{len(newly_due)} job(s) reached their follow-up date and were marked Follow-up Due.\n")
+
+    if not jobs:
+        print("No jobs pending follow-up.")
+        return 0
+
+    print(f"{'#':>3}  {'Job ID':<14}  {'Company':<20}  {'Title':<30}  {'Location'}")
+    print("-" * 95)
+    for i, job in enumerate(jobs, 1):
+        print(
+            f"{i:>3}  {job.job_id:<14}  {job.company[:20]:<20}  "
+            f"{job.title[:30]:<30}  {job.location}"
+        )
+    print(f"\n{len(jobs)} jobs pending follow-up.")
+    return 0
+
+
+def _open_db(cfg):
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+    return conn
+
+
+def cmd_prepare(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+    conn = _open_db(cfg)
+    try:
+        pack_dir = build_pack(conn, args.job, cfg)
+    except (ApprovalError, ValueError) as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    print(f"Application pack ready: {pack_dir}")
+    print("  pack.md        job, evaluation, research, verified facts, checklist")
+    print("  prompt.json    paste into a Claude chat to draft the cover note")
+    print("  cover_note.md  replace the placeholder with your reviewed note")
+    print(f"\nWhen ready: python -m jobsearch review approve --job {args.job} --note \"...\"")
+    logger.info("prepare: pack built for %s", args.job)
+    return 0
+
+
+def cmd_review_list(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+    conn = _open_db(cfg)
+    jobs = list_review_queue(conn)
+    conn.close()
+
+    if not jobs:
+        print("Review queue is empty.")
+        return 0
+
+    print(f"{'Job ID':<14}  {'Cover note':<11}  {'Company':<20}  {'Title'}")
+    print("-" * 80)
+    for job in jobs:
+        ready = "ready" if cover_note_ready(cfg, job.job_id) else "placeholder"
+        print(f"{job.job_id:<14}  {ready:<11}  {job.company[:20]:<20}  {job.title}")
+    print(f"\n{len(jobs)} pack(s) awaiting approval.")
+    return 0
+
+
+def cmd_review_approve(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+    conn = _open_db(cfg)
+    try:
+        approve_pack(conn, args.job, args.note, cfg)
+    except (ApprovalError, ValueError) as e:
+        print(f"Not approved: {e}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    print(f"Approved {args.job}. Nothing has been sent.")
+    print("Submit it yourself, then record it with:")
+    print(f"  python -m jobsearch record --job {args.job} --channel \"...\" --confirmation \"...\"")
+    logger.info("review approve: %s", args.job)
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+    conn = _open_db(cfg)
+    try:
+        status = record_application(
+            conn, args.job,
+            channel=args.channel,
+            confirmation=args.confirmation or "",
+            cv_version=args.cv_version or "",
+            recipient=args.recipient or "",
+            notes=args.notes or "",
+            follow_up_days=args.follow_up_days,
+        )
+    except (ApprovalError, ValueError) as e:
+        print(f"Not recorded: {e}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    if status == JobStatus.Applied.value:
+        print(f"Recorded {args.job} as Applied (confirmation: {args.confirmation}).")
+        print(f"Follow-up scheduled in {args.follow_up_days} days.")
+    else:
+        print(f"Recorded {args.job} as '{status}'. It is NOT marked Applied until you")
+        print(f"add a confirmation: python -m jobsearch record --job {args.job} "
+              f"--channel \"{args.channel}\" --confirmation \"...\"")
+    logger.info("record: %s -> %s", args.job, status)
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+    conn = _open_db(cfg)
+    kind = args.report_action
+    text = build_daily_report(conn) if kind == "daily" else build_weekly_report(conn)
+    conn.close()
+
+    path = write_report(text, cfg.reports_dir, kind)
+    print(text)
+    print(f"Saved: {path}")
+    logger.info("report %s written to %s", kind, path)
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Stub for unimplemented commands
 # ---------------------------------------------------------------------------
@@ -210,20 +669,75 @@ def build_parser() -> argparse.ArgumentParser:
     profile_sub.add_parser("show", help="Display the current profile")
     profile_sub.add_parser("edit", help="Edit the profile (not yet implemented)")
 
-    # Stubs — will be implemented in later phases
-    sub.add_parser("discover", help="Fetch, normalize, dedup & persist new jobs")
+    # Implemented
+    discover_p = sub.add_parser("discover", help="Fetch, normalize, dedup & persist new jobs")
+    discover_p.add_argument("--source", default=None, help="Run only this source adapter")
+    discover_p.add_argument("--dry-run", action="store_true", help="Fetch but don't write to DB")
+
+    export_p = sub.add_parser("export", help="Export discovered jobs to CSV/XLSX")
+    export_p.add_argument("--format", choices=["csv", "xlsx", "both"], default="both",
+                          help="Output format (default: both)")
+    export_p.add_argument("--status", default=None, help="Filter by job status")
+    export_p.add_argument("--limit", type=int, default=500, help="Max jobs to export")
 
     eval_p = sub.add_parser("eval", help="Export/import evaluation batches")
     eval_sub = eval_p.add_subparsers(dest="eval_action")
-    eval_sub.add_parser("export", help="Export a batch for Claude scoring")
-    eval_sub.add_parser("import", help="Import validated evaluation JSON")
+    eval_export_p = eval_sub.add_parser("export", help="Export a batch for Claude scoring")
+    eval_export_p.add_argument("--limit", type=int, default=20, help="Max jobs to export (default: 20)")
+    eval_export_p.add_argument("--status", default="New", help="Filter by job status (default: New)")
+    eval_import_p = eval_sub.add_parser("import", help="Import validated evaluation JSON")
+    eval_import_p.add_argument("--file", required=True, help="Path to evaluation response JSON")
 
-    sub.add_parser("rank", help="Apply bands & blockers, list top opportunities")
-    sub.add_parser("research", help="Record company research")
-    sub.add_parser("prepare", help="Build application pack for a job")
-    sub.add_parser("review", help="Show pending packs for approval")
-    sub.add_parser("record", help="Log an approved application")
-    sub.add_parser("track", help="Update statuses, follow-ups, outcomes")
+    rank_p = sub.add_parser("rank", help="Apply bands & blockers, list top opportunities")
+    rank_p.add_argument("--band", default=None, help="Filter by fit band (e.g. 'High priority')")
+    rank_p.add_argument("--limit", type=int, default=20, help="Max jobs to show (default: 20)")
+    research_p = sub.add_parser("research", help="Record company research")
+    research_sub = research_p.add_subparsers(dest="research_action")
+    research_add_p = research_sub.add_parser("add", help="Add or update company research")
+    research_add_p.add_argument("--company", required=True, help="Company name")
+    research_add_p.add_argument("--website", default="", help="Company website URL")
+    research_add_p.add_argument("--careers-url", default="", help="Careers page URL")
+    research_add_p.add_argument("--ats-type", default="", help="ATS type (greenhouse, lever, etc.)")
+    research_add_p.add_argument("--location", default="", help="Company location")
+    research_add_p.add_argument("--industry", default="", help="Product/industry")
+    research_add_p.add_argument("--notes", default="", help="Research notes")
+    research_show_p = research_sub.add_parser("show", help="Show company details")
+    research_show_p.add_argument("--company", required=True, help="Company name")
+    research_list_p = research_sub.add_parser("list", help="List all researched companies")
+    research_list_p.add_argument("--limit", type=int, default=50, help="Max companies to show")
+
+    prepare_p = sub.add_parser("prepare", help="Build application pack for a job")
+    prepare_p.add_argument("--job", required=True, help="Job ID (must be Shortlisted)")
+
+    review_p = sub.add_parser("review", help="Show pending packs for approval")
+    review_sub = review_p.add_subparsers(dest="review_action")
+    review_sub.add_parser("list", help="List packs awaiting approval (default)")
+    review_approve_p = review_sub.add_parser("approve", help="Approve a reviewed pack")
+    review_approve_p.add_argument("--job", required=True, help="Job ID")
+    review_approve_p.add_argument("--note", required=True, help="What you verified")
+
+    record_p = sub.add_parser("record", help="Log an application you submitted yourself")
+    record_p.add_argument("--job", required=True, help="Job ID (must be Approved)")
+    record_p.add_argument("--channel", required=True, help="How you applied (portal, email, ...)")
+    record_p.add_argument("--confirmation", default="",
+                          help="Confirmation number/email subject; omit if none received")
+    record_p.add_argument("--cv-version", default="", help="CV version used")
+    record_p.add_argument("--recipient", default="", help="Recipient, if applicable")
+    record_p.add_argument("--notes", default="", help="Notes")
+    record_p.add_argument("--follow-up-days", type=int, default=7,
+                          help="Days until follow-up (default: 7)")
+
+    track_p = sub.add_parser("track", help="Update statuses, follow-ups, outcomes")
+    track_sub = track_p.add_subparsers(dest="track_action")
+    track_set_p = track_sub.add_parser("set", help="Transition a job's status")
+    track_set_p.add_argument("--job", required=True, help="Job ID")
+    track_set_p.add_argument("--status", required=True, help="New status")
+    track_set_p.add_argument("--note", default="", help="Transition note")
+    track_show_p = track_sub.add_parser("show", help="Show job status and history")
+    track_show_p.add_argument("--job", required=True, help="Job ID")
+    track_follow_ups_p = track_sub.add_parser("follow-ups", help="List jobs pending follow-up")
+    track_follow_ups_p.add_argument("--limit", type=int, default=20, help="Max jobs to show")
+
     sub.add_parser("sources", help="Test source reachability")
 
     report_p = sub.add_parser("report", help="Generate daily or weekly reports")
@@ -241,10 +755,18 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "init": cmd_init,
     "doctor": cmd_doctor,
+    "discover": cmd_discover,
+    "export": cmd_export,
+    "rank": cmd_rank,
+    "prepare": cmd_prepare,
+    "record": cmd_record,
 }
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args()
 
@@ -266,16 +788,52 @@ def main() -> int:
     # Eval subcommand routing
     if args.command == "eval":
         action = getattr(args, "eval_action", None)
-        if action:
-            args.command = f"eval {action}"
-        return cmd_stub(args)
+        if action == "export":
+            return cmd_eval_export(args)
+        elif action == "import":
+            return cmd_eval_import(args)
+        else:
+            print("Usage: python -m jobsearch eval {export|import}")
+            return 0
 
     # Report subcommand routing
     if args.command == "report":
-        action = getattr(args, "report_action", None)
-        if action:
-            args.command = f"report {action}"
-        return cmd_stub(args)
+        if getattr(args, "report_action", None) in ("daily", "weekly"):
+            return cmd_report(args)
+        print("Usage: python -m jobsearch report {daily|weekly}")
+        return 0
+
+    # Review subcommand routing
+    if args.command == "review":
+        if getattr(args, "review_action", None) == "approve":
+            return cmd_review_approve(args)
+        return cmd_review_list(args)
+
+    # Research subcommand routing
+    if args.command == "research":
+        action = getattr(args, "research_action", None)
+        if action == "add":
+            return cmd_research_add(args)
+        elif action == "show":
+            return cmd_research_show(args)
+        elif action == "list":
+            return cmd_research_list(args)
+        else:
+            print("Usage: python -m jobsearch research {add|show|list}")
+            return 0
+
+    # Track subcommand routing
+    if args.command == "track":
+        action = getattr(args, "track_action", None)
+        if action == "set":
+            return cmd_track_set(args)
+        elif action == "show":
+            return cmd_track_show(args)
+        elif action == "follow-ups":
+            return cmd_track_follow_ups(args)
+        else:
+            print("Usage: python -m jobsearch track {set|show|follow-ups}")
+            return 0
 
     # Direct commands
     handler = COMMANDS.get(args.command, cmd_stub)

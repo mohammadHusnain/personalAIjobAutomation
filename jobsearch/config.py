@@ -177,6 +177,10 @@ class Config:
         return self.root / self.settings.storage.get("reports_dir", "data/reports")
 
     @property
+    def packs_dir(self) -> Path:
+        return self.root / self.settings.storage.get("packs_dir", "data/packs")
+
+    @property
     def logs_dir(self) -> Path:
         return self.root / self.settings.storage.get("logs_dir", "data/logs")
 

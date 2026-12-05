@@ -39,6 +39,7 @@ storage:
   db_path: "data/jobsearch.db"
   exports_dir: "data/exports"
   reports_dir: "data/reports"
+  packs_dir: "data/packs"
   logs_dir: "data/logs"
 
 reporting:

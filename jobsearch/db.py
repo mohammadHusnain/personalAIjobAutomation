@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .models import Job, JobSource, StatusLogEntry
+from .models import Application, Company, Evaluation, Job, JobSource, StatusLogEntry
 
 # ---------------------------------------------------------------------------
 # Schema migrations — ordered list, each applied once.
@@ -186,12 +186,12 @@ def insert_job(conn: sqlite3.Connection, job: Job) -> bool:
     cols = ", ".join(d.keys())
     placeholders = ", ".join(["?"] * len(d))
     try:
-        conn.execute(
+        cursor = conn.execute(
             f"INSERT OR IGNORE INTO jobs ({cols}) VALUES ({placeholders})",
             tuple(d.values()),
         )
         conn.commit()
-        return conn.total_changes > 0
+        return cursor.rowcount > 0
     except sqlite3.IntegrityError:
         return False
 
@@ -309,6 +309,184 @@ def schema_version(conn: sqlite3.Connection) -> int:
     if not table_exists(conn, "schema_version"):
         return 0
     return _current_version(conn)
+
+
+# ---------------------------------------------------------------------------
+# Company helpers
+# ---------------------------------------------------------------------------
+
+def upsert_company(conn: sqlite3.Connection, company: Company) -> None:
+    """Insert or replace a company record."""
+    d = company.to_dict()
+    cols = ", ".join(d.keys())
+    placeholders = ", ".join(["?"] * len(d))
+    conn.execute(
+        f"INSERT OR REPLACE INTO companies ({cols}) VALUES ({placeholders})",
+        tuple(d.values()),
+    )
+    conn.commit()
+
+
+def get_company(conn: sqlite3.Connection, company_name: str) -> Company | None:
+    """Fetch a single company by name."""
+    row = conn.execute(
+        "SELECT * FROM companies WHERE company = ?", (company_name,)
+    ).fetchone()
+    if row is None:
+        return None
+    return Company.from_row(dict(row))
+
+
+def list_companies(conn: sqlite3.Connection, limit: int = 50) -> list[Company]:
+    """List companies ordered by name."""
+    rows = conn.execute(
+        "SELECT * FROM companies ORDER BY company ASC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [Company.from_row(dict(r)) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Application helpers
+# ---------------------------------------------------------------------------
+
+def upsert_application(conn: sqlite3.Connection, app: Application) -> None:
+    """Insert or replace an application record (primary key is job_id)."""
+    d = app.to_dict()
+    cols = ", ".join(d.keys())
+    placeholders = ", ".join(["?"] * len(d))
+    conn.execute(
+        f"INSERT OR REPLACE INTO applications ({cols}) VALUES ({placeholders})",
+        tuple(d.values()),
+    )
+    conn.commit()
+
+
+def get_application(conn: sqlite3.Connection, job_id: str) -> Application | None:
+    """Fetch a single application by job_id."""
+    row = conn.execute(
+        "SELECT * FROM applications WHERE job_id = ?", (job_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return Application.from_row(dict(row))
+
+
+def list_applications(
+    conn: sqlite3.Connection,
+    status: str | None = None,
+    limit: int = 50,
+) -> list[Application]:
+    """List applications, optionally filtered by status, newest applied first."""
+    if status:
+        rows = conn.execute(
+            "SELECT * FROM applications WHERE status = ? "
+            "ORDER BY applied_date DESC LIMIT ?",
+            (status, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM applications ORDER BY applied_date DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [Application.from_row(dict(r)) for r in rows]
+
+
+def count_by_status(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return {status: count} for all jobs."""
+    rows = conn.execute(
+        "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
+    ).fetchall()
+    return {r["status"]: r["n"] for r in rows}
+
+
+# ---------------------------------------------------------------------------
+# Evaluation helpers
+# ---------------------------------------------------------------------------
+
+def upsert_evaluation(conn: sqlite3.Connection, ev: Evaluation) -> None:
+    """Insert or replace an evaluation (primary key is job_id)."""
+    d = ev.to_dict()
+    cols = ", ".join(d.keys())
+    placeholders = ", ".join(["?"] * len(d))
+    conn.execute(
+        f"INSERT OR REPLACE INTO evaluation ({cols}) VALUES ({placeholders})",
+        tuple(d.values()),
+    )
+    conn.commit()
+
+
+def get_evaluation(conn: sqlite3.Connection, job_id: str) -> Evaluation | None:
+    """Fetch a single evaluation by job_id."""
+    row = conn.execute(
+        "SELECT * FROM evaluation WHERE job_id = ?", (job_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return Evaluation.from_row(dict(row))
+
+
+def list_evaluations(
+    conn: sqlite3.Connection,
+    fit_band: str | None = None,
+    min_score: float | None = None,
+    limit: int = 50,
+) -> list[Evaluation]:
+    """List evaluations, optionally filtered by band and/or min score."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if fit_band:
+        clauses.append("fit_band = ?")
+        params.append(fit_band)
+    if min_score is not None:
+        clauses.append("total_score >= ?")
+        params.append(min_score)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    params.append(limit)
+    rows = conn.execute(
+        f"SELECT * FROM evaluation{where} ORDER BY total_score DESC LIMIT ?",
+        tuple(params),
+    ).fetchall()
+    return [Evaluation.from_row(dict(r)) for r in rows]
+
+
+def list_ranked_jobs(
+    conn: sqlite3.Connection,
+    fit_band: str | None = None,
+    limit: int = 50,
+) -> list[tuple[Job, Evaluation]]:
+    """Join jobs + evaluation, ordered by score DESC. Only evaluated jobs."""
+    if fit_band:
+        rows = conn.execute(
+            "SELECT j.*, e.role_fit, e.experience_fit, e.technical_fit, "
+            "e.location_fit, e.seniority_fit, e.freshness_evidence, "
+            "e.company_quality, e.total_score, e.pre_score, e.fit_band, "
+            "e.hard_blockers, e.missing_requirements, e.rationale, "
+            "e.next_action, e.evaluated_at "
+            "FROM jobs j INNER JOIN evaluation e ON j.job_id = e.job_id "
+            "WHERE e.fit_band = ? "
+            "ORDER BY e.total_score DESC LIMIT ?",
+            (fit_band, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT j.*, e.role_fit, e.experience_fit, e.technical_fit, "
+            "e.location_fit, e.seniority_fit, e.freshness_evidence, "
+            "e.company_quality, e.total_score, e.pre_score, e.fit_band, "
+            "e.hard_blockers, e.missing_requirements, e.rationale, "
+            "e.next_action, e.evaluated_at "
+            "FROM jobs j INNER JOIN evaluation e ON j.job_id = e.job_id "
+            "ORDER BY e.total_score DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    results: list[tuple[Job, Evaluation]] = []
+    for r in rows:
+        d = dict(r)
+        job = Job.from_row(d)
+        ev = Evaluation.from_row(d)
+        results.append((job, ev))
+    return results
 
 
 # ---------------------------------------------------------------------------

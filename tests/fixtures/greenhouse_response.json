@@ -1,0 +1,22 @@
+{
+  "jobs": [
+    {
+      "id": 1001,
+      "title": "Junior Software Engineer",
+      "location": {"name": "Lahore, Pakistan"},
+      "updated_at": "2026-12-01T10:00:00Z",
+      "absolute_url": "https://boards.greenhouse.io/arbisoft/jobs/1001",
+      "content": "<p>We are looking for a junior software engineer to join our team.</p>",
+      "departments": [{"name": "Engineering"}]
+    },
+    {
+      "id": 1002,
+      "title": "Frontend Developer",
+      "location": {"name": "Remote"},
+      "updated_at": "2026-11-28T08:30:00Z",
+      "absolute_url": "https://boards.greenhouse.io/arbisoft/jobs/1002",
+      "content": "<p>React and TypeScript experience required.</p>",
+      "departments": [{"name": "Engineering"}, {"name": "Frontend"}]
+    }
+  ]
+}

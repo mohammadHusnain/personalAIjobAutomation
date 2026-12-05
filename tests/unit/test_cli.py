@@ -67,8 +67,224 @@ class TestProfileShow:
         assert "Node.js" in result.stdout
 
 
+class TestDiscover:
+    def test_discover_help(self, tmp_project: Path):
+        result = run_cli("discover", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--source" in result.stdout
+        assert "--dry-run" in result.stdout
+
+    def test_discover_dry_run(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("discover", "--dry-run", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "DRY RUN" in result.stdout
+
+
+class TestEvalExport:
+    def test_eval_export_help(self, tmp_project: Path):
+        result = run_cli("eval", "export", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--limit" in result.stdout
+        assert "--status" in result.stdout
+
+    def test_eval_export_no_jobs(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("eval", "export", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "No jobs" in result.stdout
+
+
+class TestEvalImport:
+    def test_eval_import_help(self, tmp_project: Path):
+        result = run_cli("eval", "import", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--file" in result.stdout
+
+    def test_eval_import_missing_file(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("eval", "import", "--file", "nonexistent.json", cwd=tmp_project)
+        assert result.returncode == 1
+        assert "not found" in result.stderr.lower() or "not found" in result.stdout.lower()
+
+    def test_eval_import_bad_json(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        bad_file = tmp_project / "bad.json"
+        bad_file.write_text("not valid json", encoding="utf-8")
+        result = run_cli("eval", "import", "--file", str(bad_file), cwd=tmp_project)
+        assert result.returncode == 1
+
+
+class TestRank:
+    def test_rank_help(self, tmp_project: Path):
+        result = run_cli("rank", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--band" in result.stdout
+        assert "--limit" in result.stdout
+
+    def test_rank_no_evals(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("rank", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "No evaluated jobs" in result.stdout
+
+
+class TestResearchAdd:
+    def test_research_add_help(self, tmp_project: Path):
+        result = run_cli("research", "add", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--company" in result.stdout
+
+    def test_research_add(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli(
+            "research", "add",
+            "--company", "TestCorp",
+            "--website", "https://test.com",
+            "--industry", "SaaS",
+            cwd=tmp_project,
+        )
+        assert result.returncode == 0
+        assert "Saved" in result.stdout
+        assert "TestCorp" in result.stdout
+
+
+class TestResearchShow:
+    def test_research_show_nonexistent(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("research", "show", "--company", "Nope", cwd=tmp_project)
+        assert result.returncode == 1
+        assert "not found" in result.stdout.lower()
+
+    def test_research_show_after_add(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        run_cli("research", "add", "--company", "TestCorp", "--industry", "Fintech", cwd=tmp_project)
+        result = run_cli("research", "show", "--company", "TestCorp", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "TestCorp" in result.stdout
+        assert "Fintech" in result.stdout
+
+
+class TestResearchList:
+    def test_research_list_empty(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("research", "list", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "No companies" in result.stdout
+
+    def test_research_list_help(self, tmp_project: Path):
+        result = run_cli("research", "list", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--limit" in result.stdout
+
+
+class TestTrackSet:
+    def test_track_set_help(self, tmp_project: Path):
+        result = run_cli("track", "set", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--job" in result.stdout
+        assert "--status" in result.stdout
+
+    def test_track_set_nonexistent_job(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("track", "set", "--job", "nope", "--status", "Shortlisted", cwd=tmp_project)
+        assert result.returncode == 1
+
+
+class TestTrackShow:
+    def test_track_show_nonexistent(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("track", "show", "--job", "nope", cwd=tmp_project)
+        assert result.returncode == 1
+        assert "not found" in result.stdout.lower()
+
+    def test_track_show_help(self, tmp_project: Path):
+        result = run_cli("track", "show", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--job" in result.stdout
+
+
+class TestTrackFollowUps:
+    def test_follow_ups_empty(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("track", "follow-ups", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "No jobs pending" in result.stdout
+
+    def test_follow_ups_help(self, tmp_project: Path):
+        result = run_cli("track", "follow-ups", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--limit" in result.stdout
+
+
+class TestPrepare:
+    def test_prepare_help(self, tmp_project: Path):
+        result = run_cli("prepare", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--job" in result.stdout
+
+    def test_prepare_nonexistent_job(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("prepare", "--job", "nope", cwd=tmp_project)
+        assert result.returncode == 1
+        assert "not found" in result.stderr.lower()
+
+
+class TestReview:
+    def test_review_empty_queue(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("review", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "empty" in result.stdout.lower()
+
+    def test_review_approve_help(self, tmp_project: Path):
+        result = run_cli("review", "approve", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--job" in result.stdout
+        assert "--note" in result.stdout
+
+    def test_review_approve_nonexistent(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("review", "approve", "--job", "nope", "--note", "x", cwd=tmp_project)
+        assert result.returncode == 1
+
+
+class TestRecord:
+    def test_record_help(self, tmp_project: Path):
+        result = run_cli("record", "--help", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "--confirmation" in result.stdout
+        assert "--channel" in result.stdout
+
+    def test_record_nonexistent(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("record", "--job", "nope", "--channel", "portal", cwd=tmp_project)
+        assert result.returncode == 1
+
+
+class TestReport:
+    def test_report_daily(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("report", "daily", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "Daily Digest" in result.stdout
+        assert list((tmp_project / "data" / "reports").glob("daily_*.md"))
+
+    def test_report_weekly(self, tmp_project: Path):
+        run_cli("init", cwd=tmp_project)
+        result = run_cli("report", "weekly", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "Weekly Summary" in result.stdout
+        assert list((tmp_project / "data" / "reports").glob("weekly_*.md"))
+
+    def test_report_no_action(self, tmp_project: Path):
+        result = run_cli("report", cwd=tmp_project)
+        assert result.returncode == 0
+        assert "daily|weekly" in result.stdout
+
+
 class TestStubs:
-    @pytest.mark.parametrize("cmd", ["discover", "research", "prepare", "review", "record", "track", "sources"])
+    @pytest.mark.parametrize("cmd", ["sources"])
     def test_stub_commands(self, cmd: str, tmp_project: Path):
         result = run_cli(cmd, cwd=tmp_project)
         assert result.returncode == 0
