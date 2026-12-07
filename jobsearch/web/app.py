@@ -29,12 +29,15 @@ from ..db import (
     count_by_status, get_application, get_company, get_connection, get_evaluation, get_job,
     get_job_sources, get_status_log, list_companies, list_jobs, list_ranked_jobs, list_source_health,
     list_job_changes, list_source_refresh_status, list_stale_or_unevaluated_jobs, migrate,
-    EXPERIENCE_BUCKETS, VISITED_FILTERS, count_unevaluated_jobs, get_visit, get_visits,
-    recent_status_changes, record_source_health, record_visit, search_jobs_page, upsert_company,
+    EXPERIENCE_BUCKETS, SAVED_FILTERS, VISITED_FILTERS, count_unevaluated_jobs,
+    get_saved_at, get_visit, get_visits, list_refresh_runs, recent_visits_and_saves, save_job,
+    unsave_job,
+    recent_status_changes, record_source_health, record_visit, search_jobs, search_jobs_page, upsert_company,
 )
 from ..discovery import check_sources
 from ..manual import ManualJobError, add_job
 from ..refresh import BUSY, refresh_status, run_refresh
+from ..scheduler_windows import status as scheduler_status
 from ..evaluation import export_eval_batch, import_eval_results, parse_eval_text
 from ..models import Company, FitBand, Job, JobStatus
 from ..reporting import build_daily_report, build_weekly_report, write_report
@@ -84,6 +87,17 @@ class ApiError(Exception):
         self.status = status
         self.message = message
         self.details = details or []
+
+
+def _json_obj(text: Any) -> dict[str, Any]:
+    """Parse a stored JSON object; anything else becomes {}."""
+    if isinstance(text, dict):
+        return text
+    try:
+        value = json.loads(text or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _split(text: str | None, sep: str = "|") -> list[str]:
@@ -197,7 +211,16 @@ def create_app(config: Config) -> Flask:
             "last_verified_at": job.last_verified_at, "source_job_id": job.source_job_id,
             "is_new": bool(job.discovered_at) and job.discovered_at >= new_since(),
             **visit_fields(row),
+            "saved": bool(row.get("saved_at")), "saved_at": row.get("saved_at") or "",
         }
+
+    def listed_jobs(limit: int, sort: str = "score") -> tuple[list[dict[str, Any]], dict[str, int]]:
+        """Eligible jobs exactly as the Jobs list shows them by default: last 30 days, active
+        statuses only, hard caps applied. Used for dashboard numbers so they always match."""
+        return search_jobs_page(
+            db(), include_inactive=False, posted_since=window_start(max(DATE_WINDOWS)),
+            max_experience_months=max_experience(), exclude_statuses=NEVER_LISTED,
+            new_since=new_since(), sort=sort, limit=limit)
 
     def visit_fields(visit: dict[str, Any] | None) -> dict[str, Any]:
         count = int((visit or {}).get("visit_count") or 0)
@@ -241,6 +264,7 @@ def create_app(config: Config) -> Flask:
             "history": [e.to_dict() for e in get_status_log(conn, job.job_id)],
             "changes": list_job_changes(conn, job.job_id),
             "visit": visit_fields(get_visit(conn, job.job_id)),
+            "saved_at": get_saved_at(conn, job.job_id),
             "sources": get_job_sources(conn, job.job_id),
             "company": company.to_dict() if company else None,
             "allowed_transitions": sorted(
@@ -287,7 +311,46 @@ def create_app(config: Config) -> Flask:
             unverified=counts.get(JobStatus.Unverified.value, 0),
             recent=recent_status_changes(conn, limit=12),
             statuses=[s.value for s in JobStatus],
+            **overview(conn),
         )
+
+    def overview(conn) -> dict[str, Any]:
+        """Dashboard figures from real rows: listed eligible jobs (same rules as the Jobs list),
+        their distribution, the most recently found ones, and a merged activity feed."""
+        rows, totals = listed_jobs(limit=2000)
+        dist: dict[str, dict[str, int]] = {"role": {}, "source": {}, "location": {}, "experience": {}}
+        for r in rows:
+            months = r.get("experience_months")
+            exp = "Not stated" if months is None else "0–1 years" if months <= 12 else "1–2 years"
+            for key, value in (("role", r.get("role_family") or "unclassified"),
+                               ("source", r.get("source") or "unknown"),
+                               ("location", r.get("country_eligibility") or "unclassified"),
+                               ("experience", exp)):
+                dist[key][value] = dist[key].get(value, 0) + 1
+        recent_rows, _ = listed_jobs(limit=6, sort="discovered")
+        activity = [{"kind": a["kind"], "at": a["at"], "job_id": a["job_id"], "title": a["title"],
+                     "company": a["company"], "detail": f"opened {a['n']}×" if a["kind"] == "visit" else "saved"}
+                    for a in recent_visits_and_saves(conn, limit=12)]
+        activity += [{"kind": "status", "at": c["at"], "job_id": c["job_id"], "title": c["title"],
+                      "company": c["company"], "detail": f"{c['from_status']} → {c['to_status']}"}
+                     for c in recent_status_changes(conn, limit=40)
+                     # automatic rejections would flood the feed with jobs that are never listed
+                     if c["to_status"] != JobStatus.Ineligible.value][:12]
+        for run in list_refresh_runs(conn, limit=6):
+            summary = _json_obj(run.get("summary"))
+            activity.append({"kind": "refresh", "at": run.get("finished_at") or run["started_at"],
+                             "job_id": "", "title": "", "company": "",
+                             "detail": f"{run['status']} · {summary.get('new', 0)} new, "
+                                       f"{summary.get('updated', 0)} updated"})
+        activity.sort(key=lambda a: a["at"] or "", reverse=True)
+        return {
+            "eligible": totals["total"], "new_24h": totals["new"], "visited": totals["visited"],
+            "unvisited": totals["total"] - totals["visited"], "saved": totals["saved"],
+            "distribution": dist,
+            "source_labels": source_labels(sorted(dist["source"])),
+            "recent_jobs": [list_item(r) for r in recent_rows],
+            "activity": activity[:10],
+        }
 
     # ------------------------------------------------------------------ jobs
 
@@ -332,6 +395,7 @@ def create_app(config: Config) -> Flask:
             role_family=args.get("role_family") if args.get("role_family") in CATEGORIES else None,
             experience=args.get("experience") if args.get("experience") in EXPERIENCE_BUCKETS else None,
             visited=args.get("visited") if args.get("visited") in VISITED_FILTERS else None,
+            saved=args.get("saved") if args.get("saved") in SAVED_FILTERS else None,
             max_experience_months=max_experience(),   # hard caps: no filter combination bypasses
             exclude_statuses=NEVER_LISTED,             # them (rejected roles stay out of every view)
             new_since=new_since(),
@@ -343,6 +407,7 @@ def create_app(config: Config) -> Flask:
             "SELECT DISTINCT source FROM jobs WHERE source != '' ORDER BY source").fetchall()]
         return jsonify(items=[list_item(r) for r in rows], total=counts["total"],
                        new_count=counts["new"], visited_count=counts["visited"],
+                       saved_count=counts["saved"],
                        source_labels=source_labels(sources), page=page,
                        page_size=page_size, posted_within=within if posted_since else None,
                        date_windows=list(DATE_WINDOWS), sources=sources,
@@ -364,6 +429,19 @@ def create_app(config: Config) -> Flask:
     @app.get("/api/jobs/<job_id>")
     def job(job_id: str):
         return jsonify(job_detail(job_or_404(job_id)))
+
+    @app.post("/api/jobs/<job_id>/save")
+    def save(job_id: str):
+        """Bookmark a job. Separate from Shortlist: status, application and visits are untouched."""
+        job = job_or_404(job_id)
+        saved_at = save_job(db(), job.job_id, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        return jsonify(job_id=job.job_id, saved=True, saved_at=saved_at)
+
+    @app.delete("/api/jobs/<job_id>/save")
+    def unsave(job_id: str):
+        job = job_or_404(job_id)
+        unsave_job(db(), job.job_id)
+        return jsonify(job_id=job.job_id, saved=False, saved_at="")
 
     @app.post("/api/jobs/<job_id>/visit")
     def visit(job_id: str):
@@ -573,6 +651,60 @@ def create_app(config: Config) -> Flask:
     @app.get("/api/refresh/status")
     def refresh_state():
         return jsonify(refresh_status(config))
+
+    @app.get("/api/refresh/runs")
+    def refresh_runs():
+        limit = _int_arg("limit", 20, 1, 100)
+        runs = []
+        for r in list_refresh_runs(db(), limit=limit):
+            duration = None
+            if r.get("finished_at") and r.get("started_at"):
+                try:
+                    duration = round((datetime.fromisoformat(r["finished_at"])
+                                      - datetime.fromisoformat(r["started_at"])).total_seconds())
+                except ValueError:
+                    duration = None
+            runs.append({"id": r["id"], "trigger": r["trigger"], "status": r["status"],
+                         "started_at": r["started_at"], "finished_at": r.get("finished_at") or "",
+                         "duration_seconds": duration, "summary": _json_obj(r.get("summary")),
+                         "error": (r.get("error") or "")[:500]})
+        return jsonify(items=runs)
+
+    _schedule_cache: dict[str, Any] = {}
+
+    @app.get("/api/settings")
+    def settings_view():
+        """Read-only view of the search rules and schedule. Allowlisted fields only: no profile
+        facts, file paths or secrets. Rules are changed in config/*.yaml, not from the browser."""
+        filters = config.settings.filters
+        now = datetime.now(timezone.utc)
+        cached = _schedule_cache.get("value")
+        if not cached or (now - _schedule_cache["at"]).total_seconds() > 60:
+            raw = scheduler_status()
+            cached = {k: raw.get(k, "") for k in
+                      ("installed", "Status", "Next Run Time", "Last Run Time", "Last Result")}
+            _schedule_cache.update(value=cached, at=now)
+        refresh_cfg = config.settings.refresh if isinstance(config.settings.refresh, dict) else {}
+        return jsonify(
+            rules={
+                "roles": list(CATEGORIES),
+                "locations": list(LOCATION_CLASSES),
+                "onsite_city": filters.get("onsite_city", ""),
+                "allow_lahore_hybrid": bool(filters.get("allow_lahore_hybrid", False)),
+                "experience_months_max": max_experience(),
+                "strict_eligibility": bool(filters.get("strict_eligibility", False)),
+                "search_roles": [r for r in filters.get("search_roles", []) if isinstance(r, str)][:20],
+                "max_age_days": max(DATE_WINDOWS),
+                "date_windows": list(DATE_WINDOWS),
+            },
+            refresh={k: refresh_cfg.get(k) for k in
+                     ("interval_hours", "timezone", "max_age_days", "default_window_days", "lease_minutes")},
+            schedule={"installed": cached.get("installed") == "yes", "status": cached.get("Status", ""),
+                      "next_run": cached.get("Next Run Time", ""), "last_run": cached.get("Last Run Time", ""),
+                      "last_result": cached.get("Last Result", "")},
+            sources=[{"name": s.name, "display_name": s.display_name, "enabled": s.enabled,
+                      "access_method": s.access_method} for s in config.sources.sources],
+        )
 
     @app.post("/api/sources/test")
     def test_sources():

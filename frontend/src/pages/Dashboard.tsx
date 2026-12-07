@@ -1,216 +1,283 @@
-import { ArrowRight, Briefcase, CheckCircle2, Clock, Inbox, Send, Sparkles, Star, UserCheck } from "lucide-react";
-import type { ReactNode } from "react";
+import {
+  ArrowRight, Bookmark, Briefcase, CheckCircle2, ClipboardCheck, Eye, EyeOff, RefreshCw, Send, Sparkles,
+  TriangleAlert, type LucideIcon,
+} from "lucide-react";
 import { Link } from "react-router-dom";
-import { BandBadge, Card, EmptyState, ErrorBox, PageHeader, ScoreBadge, Spinner, StatusBadge } from "../components/ui";
+import {
+  Badge, ButtonLink, Callout, Card, CompanyMark, EmptyState, ErrorState, MeterList, PageHeader, PageSkeleton,
+  ScoreRing, type MeterRow,
+} from "../components/ui";
 import { useApi } from "../context";
-import { LOCATION_CLASS_LABELS, formatDateTime, relativeDate } from "../lib/format";
-import type { Summary } from "../types";
+import { RefreshStatusLine, useRefresh } from "../features/refresh/refresh";
+import {
+  LOCATION_CLASS_LABELS, ROLE_FAMILY_LABELS, formatClock, relativeDate, relativeTime,
+} from "../lib/format";
+import type { ActivityItem, SourcesResponse, Summary } from "../types";
 
-function Kpi({ label, value, icon, to, tone = "slate" }: {
+function greeting(): string {
+  const h = new Date().getHours();
+  return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
+}
+
+function StatTile({ label, value, to, icon: Icon, hint }: {
   label: string;
   value: number;
-  icon: ReactNode;
   to: string;
-  tone?: "slate" | "indigo" | "emerald" | "amber" | "orange" | "violet";
+  icon: LucideIcon;
+  hint?: string;
 }) {
-  const tones = {
-    slate: "bg-slate-100 text-slate-600",
-    indigo: "bg-indigo-50 text-indigo-600",
-    emerald: "bg-emerald-50 text-emerald-600",
-    amber: "bg-amber-50 text-amber-600",
-    orange: "bg-orange-50 text-orange-600",
-    violet: "bg-violet-50 text-violet-600",
-  };
   return (
     <Link
       to={to}
-      className="focus-ring group rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200 transition hover:shadow-md hover:ring-slate-300"
+      title={hint}
+      className="focus-ring group flex flex-col rounded-card border border-border bg-surface p-4 shadow-card transition-[border-color,box-shadow,transform] duration-150 hover:-translate-y-px hover:border-border-strong hover:shadow-raised"
     >
-      <div className="flex items-center justify-between">
-        <span className={`flex size-9 items-center justify-center rounded-lg ${tones[tone]}`}>{icon}</span>
-        <ArrowRight className="size-4 text-slate-300 transition group-hover:translate-x-0.5 group-hover:text-slate-500" />
-      </div>
-      <p className="mt-3 text-2xl font-semibold tabular-nums text-slate-900">{value}</p>
-      <p className="text-xs font-medium text-slate-500">{label}</p>
+      <span className="flex items-center justify-between text-fg-subtle">
+        <Icon className="size-4" aria-hidden />
+        <ArrowRight className="size-3.5 opacity-0 transition-[opacity,transform] duration-150 group-hover:translate-x-0.5 group-hover:opacity-100" aria-hidden />
+      </span>
+      <span className="mt-3 text-2xl font-semibold text-fg">{value}</span>
+      <span className="mt-0.5 text-xs font-medium text-fg-muted">{label}</span>
     </Link>
   );
 }
 
-function TopList({ items }: { items: Summary["top"] }) {
-  if (items.length === 0) return null;
+const ACTIVITY_ICON: Record<ActivityItem["kind"], LucideIcon> = {
+  visit: Eye, save: Bookmark, status: ClipboardCheck, refresh: RefreshCw,
+};
+
+function Activity({ items }: { items: ActivityItem[] }) {
+  if (items.length === 0) {
+    return <p className="text-sm text-fg-subtle">Nothing yet. Visits, saves, status changes and refreshes appear here.</p>;
+  }
   return (
-    <ul className="divide-y divide-slate-100">
-      {items.map((j) => (
-        <li key={j.job_id}>
-          <Link to={`/jobs/${j.job_id}`} className="flex items-center gap-4 px-5 py-3 hover:bg-slate-50">
-            <ScoreBadge score={j.score} />
-            <div className="min-w-0 flex-1">
-              <p className="flex items-center gap-1.5 truncate font-medium text-slate-900">
-                <span className="truncate">{j.title}</span>
-                {j.visited && (
-                  <span title="You opened this posting" className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-slate-400">
-                    <CheckCircle2 className="size-3.5" aria-hidden /> Visited
-                  </span>
-                )}
-              </p>
-              <p className="truncate text-sm text-slate-500">
-                {j.company} · {LOCATION_CLASS_LABELS[j.location_class] ?? (j.location || "—")}
-              </p>
-            </div>
-            <div className="hidden flex-col items-end gap-1 sm:flex">
-              <BandBadge band={j.band} />
-              <StatusBadge status={j.status} />
-            </div>
-          </Link>
-        </li>
-      ))}
-    </ul>
+    <ol className="relative space-y-4 border-l border-border pl-5">
+      {items.map((a, i) => {
+        const Icon = ACTIVITY_ICON[a.kind];
+        return (
+          <li key={`${a.kind}-${a.at}-${i}`} className="relative">
+            <span className="absolute -left-[29px] top-0.5 flex size-[18px] items-center justify-center rounded-full border border-border bg-surface text-fg-subtle">
+              <Icon className="size-2.5" aria-hidden />
+            </span>
+            <p className="text-[13px] text-fg">
+              {a.job_id ? (
+                <Link to={`/jobs/${a.job_id}`} className="font-medium hover:text-accent">{a.title}</Link>
+              ) : (
+                <span className="font-medium">Job refresh</span>
+              )}
+              <span className="text-fg-muted"> — {a.kind === "visit" ? "opened" : a.kind === "save" ? "saved" : a.detail}</span>
+            </p>
+            <p className="text-xs text-fg-subtle">
+              {a.company && `${a.company} · `}{relativeTime(a.at)}
+              {a.kind === "visit" && a.detail !== "opened 1×" && ` · ${a.detail}`}
+            </p>
+          </li>
+        );
+      })}
+    </ol>
   );
 }
 
-function PipelineBar({ label, count, max, muted = false }: { label: string; count: number; max: number; muted?: boolean }) {
-  return (
-    <>
-      <div className="mb-1 flex justify-between text-xs">
-        <span className={muted ? "font-medium text-slate-400" : "font-medium text-slate-700 group-hover:text-indigo-700"}>{label}</span>
-        <span className="tabular-nums text-slate-500">{count}</span>
-      </div>
-      <div className="h-1.5 rounded-full bg-slate-100">
-        <div className={muted ? "h-1.5 rounded-full bg-slate-300" : "h-1.5 rounded-full bg-indigo-500"} style={{ width: `${(count / max) * 100}%` }} />
-      </div>
-    </>
-  );
-}
-
-const PIPELINE_ORDER = [
-  "New", "Shortlisted", "Preparing", "Approved", "Submission unconfirmed", "Applied",
-  "Follow-up Due", "Interview", "Offer", "Rejected", "Ineligible", "Withdrawn", "Closed", "Duplicate", "Unverified",
-];
+const PIPELINE = ["New", "Shortlisted", "Preparing", "Approved", "Submission unconfirmed", "Applied",
+  "Follow-up Due", "Interview", "Offer", "Rejected", "Withdrawn", "Closed", "Unverified"];
 
 export default function Dashboard() {
-  const { data, error, loading } = useApi<Summary>("/summary");
+  const { data, error, loading, reload } = useApi<Summary>("/summary");
+  const { data: sources } = useApi<SourcesResponse>("/sources");
+  const { status } = useRefresh();
 
-  if (loading && !data) return <Spinner />;
-  if (error) return <ErrorBox message={error} />;
+  if (loading && !data) return <PageSkeleton />;
+  if (error && !data) return <ErrorState message={error} onRetry={reload} />;
   if (!data) return null;
 
-  const max = Math.max(1, ...Object.values(data.counts));
+  const dist = data.distribution;
+  const rows = (key: keyof Summary["distribution"], labels: Record<string, string>, param?: string): MeterRow[] =>
+    Object.entries(dist[key]).map(([k, v]) => ({
+      key: k,
+      label: labels[k] ?? k,
+      value: v,
+      to: param ? `/jobs?within=30&${param}=${encodeURIComponent(k)}` : undefined,
+    }));
+  const expParam: Record<string, string> = { "0–1 years": "0-1", "1–2 years": "1-2" };
+  const pipelineTotal = PIPELINE.reduce((n, s) => n + (data.counts[s] ?? 0), 0);
+  const inProgress = (data.counts.Preparing ?? 0) + (data.counts.Approved ?? 0);
+  const failedSources = (sources?.items ?? []).filter((s) => s.enabled && s.last_error && s.last_attempt_at !== s.last_success_at);
 
   return (
     <>
       <PageHeader
-        title="Overview"
-        subtitle={
-          data.last_discovered_at
-            ? `Last new job found ${relativeDate(data.last_discovered_at)} · ${data.total} jobs tracked`
-            : "No jobs yet — use “Run discovery” in the sidebar to fetch your first batch."
-        }
+        title={greeting()}
+        subtitle="Here is where your job search stands. Every number comes from your local database."
+        meta={<RefreshStatusLine />}
       />
 
       {data.unscored > 0 && (
-        <div className="mb-6 flex flex-col gap-3 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 p-5 text-white shadow-sm sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-start gap-3">
-            <Sparkles className="mt-0.5 size-5 shrink-0" />
-            <div>
-              <p className="font-semibold">{data.unscored} jobs are waiting to be scored</p>
-              <p className="text-sm text-indigo-100">
-                Export them, paste into a Claude chat, and import the reply to rank them by real fit.
-              </p>
-            </div>
-          </div>
-          <Link
-            to="/scoring"
-            className="focus-ring inline-flex shrink-0 items-center gap-2 rounded-lg bg-white px-4 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-50"
+        <div className="mb-6">
+          <Callout
+            tone="accent"
+            icon={<Sparkles />}
+            title={`${data.unscored} job${data.unscored === 1 ? " is" : "s are"} waiting for a Claude match score`}
+            action={<ButtonLink to="/matches?tab=score" variant="primary" size="sm">Score jobs</ButtonLink>}
           >
-            Score jobs <ArrowRight className="size-4" />
-          </Link>
+            Export them, paste into a Claude chat and import the reply to rank them by real fit.
+          </Callout>
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
-        <Kpi label="Jobs tracked" value={data.total} icon={<Briefcase className="size-5" />} to="/jobs" />
-        <Kpi label="High priority" value={data.high_priority} icon={<Star className="size-5" />} to="/jobs?band=High+priority" tone="emerald" />
-        <Kpi label="Not scored yet" value={data.unscored} icon={<Sparkles className="size-5" />} to="/scoring" tone="indigo" />
-        <Kpi label="Awaiting approval" value={data.awaiting_approval} icon={<UserCheck className="size-5" />} to="/applications?tab=review" tone="amber" />
-        <Kpi label="Applied" value={data.applied} icon={<Send className="size-5" />} to="/applications?tab=active" tone="violet" />
-        <Kpi label="Follow-ups due" value={data.follow_ups_due} icon={<Clock className="size-5" />} to="/applications?tab=active" tone="orange" />
-      </div>
+      <section aria-label="Key numbers" className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-7">
+        <StatTile label="Eligible jobs" value={data.eligible} to="/jobs?within=30" icon={Briefcase} hint="Posted in the last 30 days and passing every rule" />
+        <StatTile label="Found in 24h" value={data.new_24h} to="/jobs" icon={Sparkles} />
+        <StatTile label="Not visited" value={data.unvisited} to="/jobs?within=30&visited=no" icon={EyeOff} />
+        <StatTile label="Visited" value={data.visited} to="/visited" icon={Eye} />
+        <StatTile label="Saved" value={data.saved} to="/saved" icon={Bookmark} />
+        <StatTile label="Applications in progress" value={inProgress} to="/applications" icon={ClipboardCheck} hint="Preparing or approved" />
+        <StatTile label="Applied" value={data.applied} to="/applications?tab=active" icon={Send} />
+      </section>
 
-      <div className="mt-6 grid gap-6 lg:grid-cols-3">
-        <Card
-          className="lg:col-span-2"
-          title="Top open opportunities"
-          actions={<Link to="/jobs" className="text-xs font-medium text-indigo-600 hover:text-indigo-800">All jobs →</Link>}
-          padded={false}
-        >
-          {data.top.length === 0 ? (
-            <EmptyState icon={<Star className="size-8" />} title="No scored jobs yet">
-              Scores appear here after you import Claude's evaluation on the Scoring page.
-            </EmptyState>
-          ) : (
-            <>
-              <TopList items={data.top.filter((j) => j.location_class !== "lahore_hybrid")} />
-              {data.top.some((j) => j.location_class === "lahore_hybrid") && (
-                <>
-                  <p className="border-t border-slate-100 bg-violet-50/60 px-5 py-2 text-xs font-semibold uppercase tracking-wide text-violet-700">
-                    Lahore Hybrid
-                  </p>
-                  <TopList items={data.top.filter((j) => j.location_class === "lahore_hybrid")} />
-                </>
-              )}
-            </>
-          )}
-          {data.unverified > 0 && (
-            <Link to="/jobs?status=Unverified" className="block border-t border-slate-100 px-5 py-2.5 text-xs text-amber-700 hover:bg-amber-50">
-              {data.unverified} job{data.unverified === 1 ? "" : "s"} need a manual check (location, experience or duties not confirmed) →
-            </Link>
-          )}
-        </Card>
-
-        <Card title="Pipeline">
-          {data.total === 0 ? (
-            <p className="text-sm text-slate-500">Empty for now.</p>
-          ) : (
-            <ul className="space-y-2.5">
-              {PIPELINE_ORDER.filter((s) => data.counts[s]).map((s) => (
-                <li key={s}>
-                  {s === "Ineligible" ? (
-                    <div title="Failed the role, experience, location or date rules. Not listed on the Jobs page.">
-                      <PipelineBar label={s} count={data.counts[s]} max={max} muted />
-                    </div>
-                  ) : (
-                    <Link to={`/jobs?status=${encodeURIComponent(s)}`} className="group block">
-                      <PipelineBar label={s} count={data.counts[s]} max={max} />
+      <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div className="space-y-6 lg:col-span-2">
+          <Card
+            title="Recent opportunities"
+            description="Most recently found eligible jobs"
+            padded={false}
+            actions={<Link to="/jobs?within=30&sort=discovered" className="text-xs font-medium text-accent hover:underline">View all</Link>}
+          >
+            {data.recent_jobs.length === 0 ? (
+              <EmptyState icon={<Briefcase />} title="No eligible jobs in the last 30 days">
+                Refresh jobs from the header, or add one from a link on the Discover page.
+              </EmptyState>
+            ) : (
+              <ul className="divide-y divide-border">
+                {data.recent_jobs.map((j) => (
+                  <li key={j.job_id}>
+                    <Link to={`/jobs/${j.job_id}`} className="focus-ring flex items-center gap-3.5 px-5 py-3 transition-colors hover:bg-subtle">
+                      <CompanyMark name={j.company} size="sm" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium text-fg">{j.title}</span>
+                        <span className="block truncate text-xs text-fg-muted">
+                          {j.company} · {LOCATION_CLASS_LABELS[j.location_class] ?? (j.location || "—")} · found {relativeDate(j.discovered_at)}
+                        </span>
+                      </span>
+                      {j.is_new && <Badge tone="warning">Just found</Badge>}
+                      {j.visited && <Badge icon={CheckCircle2}>Visited</Badge>}
+                      <ScoreRing score={j.score} preScore={j.pre_score} size="sm" />
                     </Link>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
-      </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Card>
 
-      <Card className="mt-6" title="Recent activity" padded={false}>
-        {data.recent.length === 0 ? (
-          <EmptyState icon={<Inbox className="size-8" />} title="No status changes yet" />
-        ) : (
-          <ul className="divide-y divide-slate-100">
-            {data.recent.map((r, i) => (
-              <li key={`${r.job_id}-${r.at}-${i}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3 text-sm">
-                <span className="w-32 shrink-0 text-xs text-slate-400">{formatDateTime(r.at)}</span>
-                <Link to={`/jobs/${r.job_id}`} className="min-w-0 flex-1 truncate font-medium text-slate-800 hover:text-indigo-700">
-                  {r.title} <span className="font-normal text-slate-500">· {r.company}</span>
-                </Link>
-                <span className="flex items-center gap-1.5">
-                  <StatusBadge status={r.from_status} />
-                  <ArrowRight className="size-3 text-slate-400" />
-                  <StatusBadge status={r.to_status} />
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
+          {data.top.length > 0 && (
+            <Card title="Top Claude matches" description="Open jobs with the highest match score" padded={false}
+              actions={<Link to="/matches" className="text-xs font-medium text-accent hover:underline">All matches</Link>}>
+              <ul className="divide-y divide-border">
+                {data.top.map((j) => (
+                  <li key={j.job_id}>
+                    <Link to={`/jobs/${j.job_id}`} className="focus-ring flex items-center gap-3.5 px-5 py-3 transition-colors hover:bg-subtle">
+                      <ScoreRing score={j.score} size="sm" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium text-fg">{j.title}</span>
+                        <span className="block truncate text-xs text-fg-muted">
+                          {j.company} · {LOCATION_CLASS_LABELS[j.location_class] ?? (j.location || "—")}
+                        </span>
+                      </span>
+                      {j.visited && <Badge icon={CheckCircle2}>Visited</Badge>}
+                      <Badge>{j.band}</Badge>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
+
+          <Card title="Where the eligible jobs are" description={`${data.eligible} jobs posted in the last 30 days`}>
+            <div className="grid grid-cols-1 gap-8 sm:grid-cols-2">
+              <div>
+                <p className="mb-3 text-xs font-semibold text-fg-muted">By role</p>
+                <MeterList label="Jobs by role" total={data.eligible} rows={rows("role", ROLE_FAMILY_LABELS, "role_family")} />
+              </div>
+              <div>
+                <p className="mb-3 text-xs font-semibold text-fg-muted">By location</p>
+                <MeterList label="Jobs by location" total={data.eligible} rows={rows("location", LOCATION_CLASS_LABELS, "location_class")} />
+              </div>
+              <div>
+                <p className="mb-3 text-xs font-semibold text-fg-muted">By experience asked</p>
+                <MeterList
+                  label="Jobs by experience"
+                  total={data.eligible}
+                  rows={Object.entries(dist.experience).map(([k, v]) => ({
+                    key: k, label: k, value: v, to: expParam[k] ? `/jobs?within=30&experience=${expParam[k]}` : undefined,
+                  }))}
+                />
+              </div>
+              <div>
+                <p className="mb-3 text-xs font-semibold text-fg-muted">By source</p>
+                <MeterList label="Jobs by source" total={data.eligible} rows={rows("source", data.source_labels, "source")} />
+              </div>
+            </div>
+          </Card>
+        </div>
+
+        <div className="space-y-6">
+          <Card title="Job refresh" description={status ? `Every ${status.interval_hours} h · ${status.timezone}` : undefined}>
+            <dl className="space-y-2.5 text-sm">
+              <div className="flex justify-between gap-3">
+                <dt className="text-fg-muted">Last run</dt>
+                <dd className="text-right"><RefreshStatusLine /></dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-fg-muted">Last success</dt>
+                <dd className="text-fg">{status?.last_success_at ? relativeTime(status.last_success_at) : "Never"}</dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-fg-muted">Next automatic</dt>
+                <dd className="text-fg">{status ? formatClock(status.next_run_at) : "—"}</dd>
+              </div>
+            </dl>
+            {status?.stale && (
+              <p className="mt-3 flex gap-2 text-xs text-warning">
+                <TriangleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
+                No successful refresh in the last {status.interval_hours}+ hours. Is the PC asleep, or is the schedule not installed?
+              </p>
+            )}
+            {failedSources.length > 0 && (
+              <div className="mt-4 border-t border-border pt-3">
+                <p className="mb-1.5 text-xs font-semibold text-danger">Sources whose last attempt failed</p>
+                <ul className="space-y-1 text-xs text-fg-muted">
+                  {failedSources.map((s) => <li key={s.name}><span className="font-medium text-fg">{s.display_name}</span> — {s.last_error.slice(0, 90)}</li>)}
+                </ul>
+              </div>
+            )}
+            <Link to="/settings" className="mt-4 inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline">
+              Refresh history <ArrowRight className="size-3" aria-hidden />
+            </Link>
+          </Card>
+
+          <Card title="Activity">
+            <Activity items={data.activity} />
+          </Card>
+
+          <Card title="Pipeline" description="Every tracked job by status">
+            <MeterList
+              label="Jobs by status"
+              total={Math.max(1, pipelineTotal)}
+              rows={PIPELINE.filter((s) => data.counts[s]).map((s) => ({
+                key: s,
+                label: s === "Unverified" ? "Needs check" : s,
+                value: data.counts[s],
+                to: `/jobs?status=${encodeURIComponent(s)}&within=30`,
+              }))}
+              emptyText="No jobs tracked yet."
+            />
+            {(data.counts.Ineligible ?? 0) > 0 && (
+              <p className="mt-3 text-[11px] text-fg-subtle">
+                Plus {data.counts.Ineligible} ineligible jobs, kept for history but never listed.
+              </p>
+            )}
+          </Card>
+        </div>
+      </div>
     </>
   );
 }

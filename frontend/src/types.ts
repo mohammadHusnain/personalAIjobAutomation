@@ -27,6 +27,8 @@ export interface JobListItem {
   visit_count: number;
   first_visited_at: string;
   last_visited_at: string;
+  saved: boolean;
+  saved_at: string;
 }
 
 /** Whether the user opened the job's posting. Separate from the application status. */
@@ -42,6 +44,7 @@ export interface JobsResponse {
   total: number;
   new_count: number;
   visited_count: number;
+  saved_count: number;
   source_labels: Record<string, string>;
   page: number;
   page_size: number;
@@ -72,6 +75,12 @@ export interface Job {
   application_url: string;
   description_summary: string;
   status: string;
+  posted_at: string;
+  posted_precision: string;
+  last_verified_at: string;
+  eligibility_reason: string;
+  experience_months: number | null;
+  source_job_id: string;
 }
 
 export interface Dimension {
@@ -147,6 +156,8 @@ export interface JobDetail {
   company: Company | null;
   allowed_transitions: string[];
   visit: VisitInfo;
+  saved_at: string;
+  changes: { field: string; old_value: string; new_value: string; changed_at: string }[];
   pack: { exists: boolean; cover_note: string; cover_note_ready: boolean };
   recorded_status?: string;
 }
@@ -175,6 +186,50 @@ export interface Summary {
   unverified: number;
   recent: RecentChange[];
   statuses: string[];
+  eligible: number;
+  new_24h: number;
+  visited: number;
+  unvisited: number;
+  saved: number;
+  distribution: Record<"role" | "source" | "location" | "experience", Record<string, number>>;
+  source_labels: Record<string, string>;
+  recent_jobs: JobListItem[];
+  activity: ActivityItem[];
+}
+
+export interface ActivityItem {
+  kind: "visit" | "save" | "status" | "refresh";
+  at: string;
+  job_id: string;
+  title: string;
+  company: string;
+  detail: string;
+}
+
+export interface RefreshRunItem {
+  id: number;
+  trigger: string;
+  status: "running" | "success" | "partial" | "failed" | "interrupted" | string;
+  started_at: string;
+  finished_at: string;
+  duration_seconds: number | null;
+  summary: {
+    fetched?: number; new?: number; new_unverified?: number; updated?: number; unchanged?: number;
+    filtered?: number; filtered_by_rule?: Record<string, number>; source_counts?: Record<string, number>;
+    failed_sources?: string[]; errors?: string[]; warnings?: string[];
+  };
+  error: string;
+}
+
+export interface SettingsResponse {
+  rules: {
+    roles: string[]; locations: string[]; onsite_city: string; allow_lahore_hybrid: boolean;
+    experience_months_max: number; strict_eligibility: boolean; search_roles: string[];
+    max_age_days: number; date_windows: number[];
+  };
+  refresh: { interval_hours: number | null; timezone: string | null; max_age_days: number | null; default_window_days: number | null; lease_minutes: number | null };
+  schedule: { installed: boolean; status: string; next_run: string; last_run: string; last_result: string };
+  sources: { name: string; display_name: string; enabled: boolean; access_method: string }[];
 }
 
 export interface SourceItem {

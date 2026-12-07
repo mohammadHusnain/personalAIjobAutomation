@@ -1,19 +1,27 @@
 import { useCallback } from "react";
 import { api, errorMessage } from "../api";
-import { useApp } from "../context";
+import { clearApiCache, useApp } from "../context";
 import type { VisitInfo } from "../types";
 
 export const NOT_VISITED: VisitInfo = { visited: false, visit_count: 0, first_visited_at: "", last_visited_at: "" };
 
+export interface SaveInfo {
+  saved: boolean;
+  saved_at: string;
+}
+
+export type JobPatch = Partial<VisitInfo & SaveInfo>;
+
 /**
- * Records that the user opened a job's posting. The new tab is opened by the link itself, so
- * navigation is never delayed. The page's data is updated at once, then replaced with what the
- * server saved; if saving fails it is reverted and an error is shown (never a false "saved").
- * A visit only means the button was clicked, not that the page loaded or was read.
+ * Optimistic job actions shared by every list and the detail page:
+ *  1. update the UI at once, 2. send the request, 3. replace with what the server saved,
+ *  4. on failure roll back and say so (never a false "saved").
+ * Opening a posting is recorded as a visit only — never as an application.
  */
-export function useRecordVisit(apply: (jobId: string, visit: VisitInfo) => void) {
+export function useJobActions(apply: (jobId: string, patch: JobPatch) => void) {
   const { notify } = useApp();
-  return useCallback(
+
+  const recordVisit = useCallback(
     async (jobId: string, previous: VisitInfo) => {
       const now = new Date().toISOString();
       apply(jobId, {
@@ -25,6 +33,7 @@ export function useRecordVisit(apply: (jobId: string, visit: VisitInfo) => void)
       try {
         const res = await api.postKeepalive<{ visit: VisitInfo }>(`/jobs/${encodeURIComponent(jobId)}/visit`);
         apply(jobId, res.visit);
+        clearApiCache();
       } catch (err) {
         apply(jobId, previous);
         notify(`Couldn't save that visit, so it isn't marked as visited. ${errorMessage(err)}`, "error");
@@ -32,17 +41,40 @@ export function useRecordVisit(apply: (jobId: string, visit: VisitInfo) => void)
     },
     [apply, notify],
   );
+
+  const toggleSave = useCallback(
+    async (jobId: string, previous: SaveInfo) => {
+      const next = !previous.saved;
+      apply(jobId, { saved: next, saved_at: next ? new Date().toISOString() : "" });
+      try {
+        const path = `/jobs/${encodeURIComponent(jobId)}/save`;
+        const res = next ? await api.post<SaveInfo>(path) : await api.del<SaveInfo>(path);
+        apply(jobId, { saved: res.saved, saved_at: res.saved_at });
+        clearApiCache();
+        notify(next ? "Saved — find it under Saved jobs" : "Removed from saved jobs", "info");
+      } catch (err) {
+        apply(jobId, previous);
+        notify(`Couldn't ${next ? "save" : "unsave"} the job; nothing changed. ${errorMessage(err)}`, "error");
+      }
+    },
+    [apply, notify],
+  );
+
+  return { recordVisit, toggleSave };
 }
 
-/** Patch one job's visit fields in a list, keeping the "visited" total in step. */
-export function patchVisit<T extends { job_id: string } & VisitInfo>(
-  items: T[], jobId: string, visit: VisitInfo,
-): { items: T[]; delta: number } {
-  let delta = 0;
+/** Patch one job in a list; returns the change in visited / saved totals for counters. */
+export function patchJob<T extends { job_id: string } & VisitInfo & SaveInfo>(
+  items: T[], jobId: string, patch: JobPatch,
+): { items: T[]; visitedDelta: number; savedDelta: number } {
+  let visitedDelta = 0;
+  let savedDelta = 0;
   const next = items.map((i) => {
     if (i.job_id !== jobId) return i;
-    delta = Number(visit.visited) - Number(i.visited);
-    return { ...i, ...visit };
+    const merged = { ...i, ...patch };
+    visitedDelta = Number(merged.visited) - Number(i.visited);
+    savedDelta = Number(merged.saved) - Number(i.saved);
+    return merged;
   });
-  return { items: next, delta };
+  return { items: next, visitedDelta, savedDelta };
 }

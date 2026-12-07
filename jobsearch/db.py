@@ -180,6 +180,12 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX IF NOT EXISTS idx_jobs_role_family ON jobs(role_family);
     """,
+    # v4 — saved bookmarks. Separate from the application workflow (Shortlist) and from visits.
+    """    CREATE TABLE IF NOT EXISTS job_saves (
+        job_id   TEXT PRIMARY KEY REFERENCES jobs(job_id),
+        saved_at TEXT NOT NULL
+    );
+    """,
 ]
 
 # Python backfills run right after the matching migration (index = schema version).
@@ -381,6 +387,8 @@ def search_jobs(
         params.append(location_class)
     if band == "unscored":
         clauses.append("e.job_id IS NULL")
+    elif band == "scored":
+        clauses.append("e.job_id IS NOT NULL")
     elif band:
         clauses.append("e.fit_band = ?")
         params.append(band)
@@ -940,10 +948,41 @@ def get_visits(conn: sqlite3.Connection, job_ids: list[str]) -> dict[str, dict[s
     return {r["job_id"]: dict(r) for r in rows}
 
 
+def save_job(conn: sqlite3.Connection, job_id: str, now: str) -> str:
+    """Bookmark a job; saving again keeps the original saved_at. Touches only job_saves."""
+    conn.execute("INSERT OR IGNORE INTO job_saves (job_id, saved_at) VALUES (?, ?)", (job_id, now))
+    conn.commit()
+    return conn.execute("SELECT saved_at FROM job_saves WHERE job_id = ?", (job_id,)).fetchone()[0]
+
+
+def unsave_job(conn: sqlite3.Connection, job_id: str) -> None:
+    conn.execute("DELETE FROM job_saves WHERE job_id = ?", (job_id,))
+    conn.commit()
+
+
+def get_saved_at(conn: sqlite3.Connection, job_id: str) -> str:
+    row = conn.execute("SELECT saved_at FROM job_saves WHERE job_id = ?", (job_id,)).fetchone()
+    return row[0] if row else ""
+
+
+def recent_visits_and_saves(conn: sqlite3.Connection, limit: int = 12) -> list[dict[str, Any]]:
+    """Latest visits and saves, newest first, for the activity feed."""
+    rows = conn.execute(
+        "SELECT * FROM ("
+        " SELECT 'visit' AS kind, v.last_visited_at AS at, v.job_id, j.title, j.company, v.visit_count AS n"
+        " FROM job_visits v JOIN jobs j ON j.job_id = v.job_id"
+        " UNION ALL"
+        " SELECT 'save' AS kind, s.saved_at AS at, s.job_id, j.title, j.company, 1 AS n"
+        " FROM job_saves s JOIN jobs j ON j.job_id = s.job_id"
+        ") ORDER BY at DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
 # Experience buckets by the most a posting asks for. Jobs that state no years (entry level /
 # junior, already accepted by eligibility) belong to every bucket.
 EXPERIENCE_BUCKETS: dict[str, tuple[float, float]] = {"0-1": (0, 12), "1-2": (12, 24), "0-2": (0, 24)}
 VISITED_FILTERS = ("yes", "no")
+SAVED_FILTERS = ("yes", "no")
 
 
 _SORTS = {
@@ -951,6 +990,8 @@ _SORTS = {
     "posted": "j.posted_at DESC, j.discovered_at DESC",
     "discovered": "j.discovered_at DESC",
     "company": "LOWER(j.company), j.posted_at DESC",
+    "visited": "(v.last_visited_at IS NULL), v.last_visited_at DESC, j.posted_at DESC",
+    "saved": "(sv.saved_at IS NULL), sv.saved_at DESC, j.posted_at DESC",
 }
 
 
@@ -967,6 +1008,7 @@ def search_jobs_page(
     role_family: str | None = None,
     experience: str | None = None,
     visited: str | None = None,
+    saved: str | None = None,
     max_experience_months: float | None = None,
     exclude_statuses: tuple[str, ...] = (),
     new_since: str = "",
@@ -1001,6 +1043,10 @@ def search_jobs_page(
         clauses.append("v.job_id IS NOT NULL")
     elif visited == "no":
         clauses.append("v.job_id IS NULL")
+    if saved == "yes":
+        clauses.append("sv.job_id IS NOT NULL")
+    elif saved == "no":
+        clauses.append("sv.job_id IS NULL")
     if status:
         clauses.append("j.status = ?")
         params.append(status)
@@ -1030,24 +1076,27 @@ def search_jobs_page(
         params.extend(HIDDEN_FROM_PRIMARY)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     joins = (" LEFT JOIN evaluation e ON j.job_id = e.job_id"   # fixed text, no input
-             " LEFT JOIN job_visits v ON j.job_id = v.job_id")
+             " LEFT JOIN job_visits v ON j.job_id = v.job_id"
+             " LEFT JOIN job_saves sv ON j.job_id = sv.job_id")
     counts = conn.execute(
         "SELECT COUNT(*), "
         "COALESCE(SUM(CASE WHEN ? != '' AND j.discovered_at >= ? THEN 1 ELSE 0 END), 0), "
-        "COALESCE(SUM(CASE WHEN v.job_id IS NOT NULL THEN 1 ELSE 0 END), 0) "
+        "COALESCE(SUM(CASE WHEN v.job_id IS NOT NULL THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN sv.job_id IS NOT NULL THEN 1 ELSE 0 END), 0) "
         f"FROM jobs j{joins}{where}",
         (new_since, new_since, *params),
     ).fetchone()
     order_by = _SORTS.get(sort, _SORTS["score"])  # fixed mapping; request text never reaches SQL
     rows = conn.execute(
         "SELECT j.*, e.total_score, e.fit_band, e.hard_blockers, e.evaluated_at, "
-        "v.first_visited_at, v.last_visited_at, COALESCE(v.visit_count, 0) AS visit_count "
+        "v.first_visited_at, v.last_visited_at, COALESCE(v.visit_count, 0) AS visit_count, "
+        "COALESCE(sv.saved_at, '') AS saved_at "
         f"FROM jobs j{joins}{where} "
         f"ORDER BY {order_by} LIMIT ? OFFSET ?",
         (*params, limit, offset),
     ).fetchall()
     return [dict(r) for r in rows], {"total": int(counts[0]), "new": int(counts[1]),
-                                     "visited": int(counts[2])}
+                                     "visited": int(counts[2]), "saved": int(counts[3])}
 
 
 def count_unevaluated_jobs(conn: sqlite3.Connection, status: str | None = None) -> int:
