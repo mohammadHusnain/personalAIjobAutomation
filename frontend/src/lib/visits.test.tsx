@@ -80,3 +80,27 @@ describe("patchJob", () => {
     expect(r.items[1]).toBe(items[1]);
   });
 });
+
+describe("patchCachedJobs", () => {
+  it("updates the job in cached lists and job pages, leaving other jobs alone", async () => {
+    const { patchCachedJobs, prefetchApi } = await import("../context");
+    api.get.mockImplementation(async (path: string) =>
+      path.startsWith("/jobs?")
+        ? { items: [{ job_id: "a", visited: false, saved: false }, { job_id: "b", visited: false, saved: false }] }
+        : { job: { job_id: "a" }, visit: { visited: false, visit_count: 0 }, saved_at: "" });
+    prefetchApi("/jobs?x=1");
+    prefetchApi("/jobs/a");
+    await new Promise((r) => setTimeout(r, 0));
+    patchCachedJobs("a", { visited: true, visit_count: 1, saved: true, saved_at: "T" });
+    // A component mounting now gets the patched copy straight from the cache.
+    const { useApi } = await import("../context");
+    const list = renderHook(() => useApi<{ items: { job_id: string; visited: boolean; saved: boolean }[] }>("/jobs?x=1"), { wrapper });
+    const detail = renderHook(() => useApi<{ visit: { visit_count: number }; saved_at: string }>("/jobs/a"), { wrapper });
+    expect(list.result.current.data?.items).toEqual([
+      { job_id: "a", visited: true, visit_count: 1, saved: true, saved_at: "T" },
+      { job_id: "b", visited: false, saved: false },
+    ]);
+    expect(detail.result.current.data?.visit.visit_count).toBe(1);
+    expect(detail.result.current.data?.saved_at).toBe("T");
+  });
+});

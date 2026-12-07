@@ -1,0 +1,1 @@
+import{B as e,ht as t,pr as n,w as r}from"./index-C1P44Q62.js";var i=n();function a(){return(0,i.jsx)(r,{icon:(0,i.jsx)(t,{}),title:`Page not found`,action:(0,i.jsx)(e,{to:`/`,variant:`primary`,children:`Back to the overview`}),children:`That address doesn't match any page in the app.`})}export{a as default};

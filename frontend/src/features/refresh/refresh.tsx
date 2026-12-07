@@ -42,8 +42,16 @@ export function RefreshProvider({ children }: { children: ReactNode }) {
 
   const refreshing = runningTask === "refresh" || Boolean(status?.running);
   useEffect(() => {
-    const timer = setInterval(() => void load(), refreshing ? 3000 : 60_000);
-    return () => clearInterval(timer);
+    // No polling while the tab is hidden; catch up as soon as it is visible again.
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, refreshing ? 3000 : 60_000);
+    const onVisible = () => { if (document.visibilityState === "visible") void load(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [refreshing, load]);
 
   const start = useCallback(async () => {

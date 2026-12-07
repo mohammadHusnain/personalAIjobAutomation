@@ -186,6 +186,19 @@ MIGRATIONS: list[str] = [
         saved_at TEXT NOT NULL
     );
     """,
+    # v5 — covering index for the job list: filtering, counting and sorting read only these
+    # small columns, never the rows (which hold long descriptions).
+    """
+    CREATE INDEX IF NOT EXISTS idx_jobs_listing ON jobs(
+        posted_at, status, experience_months, role_family, country_eligibility, source,
+        pre_score, discovered_at, company, job_id);
+    """,
+    # v6 — drop single-column indexes on low-variety columns: the planner preferred them over
+    # idx_jobs_listing and then read every matching row; the covering index serves both filters.
+    """
+    DROP INDEX IF EXISTS idx_jobs_role_family;
+    DROP INDEX IF EXISTS idx_jobs_location_class;
+    """,
 ]
 
 # Python backfills run right after the matching migration (index = schema version).
@@ -730,8 +743,10 @@ def list_ranked_jobs(
         "e.company_quality, e.total_score, e.pre_score, e.fit_band, "
         "e.hard_blockers, e.missing_requirements, e.rationale, "
         "e.next_action, e.evaluated_at "
-        f"FROM jobs j INNER JOIN evaluation e ON j.job_id = e.job_id{where} "
-        "ORDER BY e.total_score DESC LIMIT ?",
+        # CROSS JOIN fixes the loop order: walk the (small) evaluation table and look each job up
+        # by key, instead of scanning every job row (and its description) to find scored ones.
+        f"FROM evaluation e CROSS JOIN jobs j ON j.job_id = e.job_id{where} "
+        "ORDER BY e.total_score DESC, j.job_id LIMIT ?",
         tuple(params),
     ).fetchall()
 
@@ -985,18 +1000,22 @@ VISITED_FILTERS = ("yes", "no")
 SAVED_FILTERS = ("yes", "no")
 
 
+# Every sort ends with job_id so ties have one fixed order: pages never repeat or skip a job.
 _SORTS = {
-    "score": "(e.total_score IS NULL), COALESCE(e.total_score, j.pre_score, 0) DESC, j.posted_at DESC",
-    "posted": "j.posted_at DESC, j.discovered_at DESC",
-    "discovered": "j.discovered_at DESC",
-    "company": "LOWER(j.company), j.posted_at DESC",
-    "visited": "(v.last_visited_at IS NULL), v.last_visited_at DESC, j.posted_at DESC",
-    "saved": "(sv.saved_at IS NULL), sv.saved_at DESC, j.posted_at DESC",
+    "score": "(e.total_score IS NULL), COALESCE(e.total_score, j.pre_score, 0) DESC, j.posted_at DESC, j.job_id",
+    "posted": "j.posted_at DESC, j.discovered_at DESC, j.job_id",
+    "discovered": "j.discovered_at DESC, j.job_id",
+    "company": "LOWER(j.company), j.posted_at DESC, j.job_id",
+    "visited": "(v.last_visited_at IS NULL), v.last_visited_at DESC, j.posted_at DESC, j.job_id",
+    "saved": "(sv.saved_at IS NULL), sv.saved_at DESC, j.posted_at DESC, j.job_id",
 }
 
+_LISTING_JOINS = (" LEFT JOIN evaluation e ON j.job_id = e.job_id"   # fixed text, no input
+                  " LEFT JOIN job_visits v ON j.job_id = v.job_id"
+                  " LEFT JOIN job_saves sv ON j.job_id = sv.job_id")
 
-def search_jobs_page(
-    conn: sqlite3.Connection,
+
+def _listing_where(
     *,
     status: str | None = None,
     band: str | None = None,
@@ -1011,18 +1030,9 @@ def search_jobs_page(
     saved: str | None = None,
     max_experience_months: float | None = None,
     exclude_statuses: tuple[str, ...] = (),
-    new_since: str = "",
-    sort: str = "score",
-    limit: int = 25,
-    offset: int = 0,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Paged, SQL-sorted job search. Every filter combines with AND.
-
-    posted_since (UTC ISO) keeps only jobs with a known posting time at or after it, so jobs
-    with unknown dates never appear in a date window. max_experience_months is a hard cap that
-    applies to every view. Returns (rows, counts) where counts has total, new (discovered at or
-    after new_since) and visited for the whole filtered set.
-    """
+) -> tuple[str, list[Any]]:
+    """WHERE clause + parameters shared by the job list and its breakdowns (one definition of
+    what a filter means). Values are always parameters; only fixed text is concatenated."""
     clauses: list[str] = []
     params: list[Any] = []
     if exclude_statuses:
@@ -1058,6 +1068,8 @@ def search_jobs_page(
         params.append(posted_since)
     if band == "unscored":
         clauses.append("e.job_id IS NULL")
+    elif band == "scored":
+        clauses.append("e.job_id IS NOT NULL")
     elif band:
         clauses.append("e.fit_band = ?")
         params.append(band)
@@ -1074,10 +1086,31 @@ def search_jobs_page(
     if not include_inactive and not status:
         clauses.append(f"j.status NOT IN ({', '.join('?' * len(HIDDEN_FROM_PRIMARY))})")
         params.extend(HIDDEN_FROM_PRIMARY)
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    joins = (" LEFT JOIN evaluation e ON j.job_id = e.job_id"   # fixed text, no input
-             " LEFT JOIN job_visits v ON j.job_id = v.job_id"
-             " LEFT JOIN job_saves sv ON j.job_id = sv.job_id")
+    return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+
+def search_jobs_page(
+    conn: sqlite3.Connection,
+    *,
+    new_since: str = "",
+    sort: str = "score",
+    limit: int = 25,
+    offset: int = 0,
+    **filters: Any,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Paged, SQL-sorted job search. Every filter combines with AND (see _listing_where).
+
+    posted_since (UTC ISO) keeps only jobs with a known posting time at or after it, so jobs
+    with unknown dates never appear in a date window. max_experience_months is a hard cap that
+    applies to every view. Returns (rows, counts) where counts has total, new (discovered at or
+    after new_since), visited and saved for the whole filtered set.
+
+    Two steps keep it fast on a large table: counting and choosing the page's ids touch only the
+    small columns (served by idx_jobs_listing), and full rows - with their long descriptions -
+    are read for the page's jobs alone.
+    """
+    where, params = _listing_where(**filters)
+    joins = _LISTING_JOINS
     counts = conn.execute(
         "SELECT COUNT(*), "
         "COALESCE(SUM(CASE WHEN ? != '' AND j.discovered_at >= ? THEN 1 ELSE 0 END), 0), "
@@ -1086,17 +1119,50 @@ def search_jobs_page(
         f"FROM jobs j{joins}{where}",
         (new_since, new_since, *params),
     ).fetchone()
+    totals = {"total": int(counts[0]), "new": int(counts[1]), "visited": int(counts[2]),
+              "saved": int(counts[3])}
+    if limit <= 0 or not totals["total"]:
+        return [], totals
     order_by = _SORTS.get(sort, _SORTS["score"])  # fixed mapping; request text never reaches SQL
+    ids = [r[0] for r in conn.execute(
+        f"SELECT j.job_id FROM jobs j{joins}{where} ORDER BY {order_by} LIMIT ? OFFSET ?",
+        (*params, limit, offset),
+    )]
+    if not ids:
+        return [], totals
+    placeholders = ", ".join("?" * len(ids))
     rows = conn.execute(
         "SELECT j.*, e.total_score, e.fit_band, e.hard_blockers, e.evaluated_at, "
         "v.first_visited_at, v.last_visited_at, COALESCE(v.visit_count, 0) AS visit_count, "
         "COALESCE(sv.saved_at, '') AS saved_at "
-        f"FROM jobs j{joins}{where} "
-        f"ORDER BY {order_by} LIMIT ? OFFSET ?",
-        (*params, limit, offset),
+        f"FROM jobs j{joins} WHERE j.job_id IN ({placeholders})",
+        ids,
     ).fetchall()
-    return [dict(r) for r in rows], {"total": int(counts[0]), "new": int(counts[1]),
-                                     "visited": int(counts[2]), "saved": int(counts[3])}
+    by_id = {r["job_id"]: dict(r) for r in rows}
+    return [by_id[i] for i in ids if i in by_id], totals
+
+
+_BREAKDOWNS = (
+    ("role", "COALESCE(NULLIF(j.role_family, ''), 'unclassified')"),
+    ("source", "COALESCE(NULLIF(j.source, ''), 'unknown')"),
+    ("location", "COALESCE(NULLIF(j.country_eligibility, ''), 'unclassified')"),
+    ("experience", "CASE WHEN j.experience_months IS NULL THEN 'Not stated' "
+                   "WHEN j.experience_months <= 12 THEN '0–1 years' ELSE '1–2 years' END"),
+)
+
+
+def listing_breakdown(conn: sqlite3.Connection, **filters: Any) -> dict[str, dict[str, int]]:
+    """Counts of the filtered job set by role, source, location and experience asked, computed
+    in SQL (GROUP BY over the covering index) instead of loading every row."""
+    where, params = _listing_where(**filters)
+    joins = _LISTING_JOINS
+    out: dict[str, dict[str, int]] = {}
+    for key, clause in _BREAKDOWNS:   # fixed expressions; no request text
+        rows = conn.execute(
+            f"SELECT {clause} AS k, COUNT(*) FROM jobs j{joins}{where} GROUP BY k", params,
+        ).fetchall()
+        out[key] = {r[0]: int(r[1]) for r in rows}
+    return out
 
 
 def count_unevaluated_jobs(conn: sqlite3.Connection, status: str | None = None) -> int:

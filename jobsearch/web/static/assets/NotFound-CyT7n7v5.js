@@ -1,1 +1,0 @@
-import{R as e,S as t,dr as n,pt as r}from"./index-CUl4REUI.js";var i=n();function a(){return(0,i.jsx)(t,{icon:(0,i.jsx)(r,{}),title:`Page not found`,action:(0,i.jsx)(e,{to:`/`,variant:`primary`,children:`Back to the overview`}),children:`That address doesn't match any page in the app.`})}export{a as default};

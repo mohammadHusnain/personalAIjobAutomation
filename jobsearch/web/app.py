@@ -8,9 +8,13 @@ come from a localhost origin (blocks cross-site requests); the Host header must 
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
 import json
 import logging
+import mimetypes
 import re
+from collections import OrderedDict
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,7 +33,7 @@ from ..db import (
     count_by_status, get_application, get_company, get_connection, get_evaluation, get_job,
     get_job_sources, get_status_log, list_companies, list_jobs, list_ranked_jobs, list_source_health,
     list_job_changes, list_source_refresh_status, list_stale_or_unevaluated_jobs, migrate,
-    EXPERIENCE_BUCKETS, SAVED_FILTERS, VISITED_FILTERS, count_unevaluated_jobs,
+    EXPERIENCE_BUCKETS, SAVED_FILTERS, listing_breakdown, VISITED_FILTERS, count_unevaluated_jobs,
     get_saved_at, get_visit, get_visits, list_refresh_runs, recent_visits_and_saves, save_job,
     unsave_job,
     recent_status_changes, record_source_health, record_visit, search_jobs, search_jobs_page, upsert_company,
@@ -191,10 +195,31 @@ def create_app(config: Config) -> Flask:
 
     # ------------------------------------------------------------------ serializers
 
+    # Hard blockers depend only on the job's own fields and this app's (fixed) config, so the
+    # result is cached under a hash of exactly those fields: any change at the source gives a new
+    # key, so a stale answer is never served. Bounded LRU; per app instance (per config).
+    blocker_cache: "OrderedDict[tuple[str, str], list[str]]" = OrderedDict()
+
+    def blockers_for(job: Job) -> list[str]:
+        fingerprint = hashlib.sha1("\x1f".join(str(v) for v in (
+            job.title, job.location, job.description_summary, job.experience_range, job.work_mode,
+            job.country_eligibility, job.role_family, job.key_skills,
+        )).encode("utf-8", "replace")).hexdigest()
+        key = (job.job_id, fingerprint)
+        hit = blocker_cache.get(key)
+        if hit is not None:
+            blocker_cache.move_to_end(key)
+            return list(hit)
+        result = check_hard_blockers(job, config)
+        blocker_cache[key] = result
+        if len(blocker_cache) > 5000:
+            blocker_cache.popitem(last=False)
+        return list(result)
+
     def list_item(row: dict[str, Any]) -> dict[str, Any]:
         job = Job.from_row(row)
         scored = row.get("total_score") is not None
-        blockers = _split(row.get("hard_blockers")) if scored else check_hard_blockers(job, config)
+        blockers = _split(row.get("hard_blockers")) if scored else blockers_for(job)
         return {
             "job_id": job.job_id, "title": job.title, "company": job.company,
             "location": job.location, "work_mode": job.work_mode,
@@ -214,13 +239,14 @@ def create_app(config: Config) -> Flask:
             "saved": bool(row.get("saved_at")), "saved_at": row.get("saved_at") or "",
         }
 
-    def listed_jobs(limit: int, sort: str = "score") -> tuple[list[dict[str, Any]], dict[str, int]]:
+    def listed_filters() -> dict[str, Any]:
         """Eligible jobs exactly as the Jobs list shows them by default: last 30 days, active
         statuses only, hard caps applied. Used for dashboard numbers so they always match."""
-        return search_jobs_page(
-            db(), include_inactive=False, posted_since=window_start(max(DATE_WINDOWS)),
-            max_experience_months=max_experience(), exclude_statuses=NEVER_LISTED,
-            new_since=new_since(), sort=sort, limit=limit)
+        return dict(include_inactive=False, posted_since=window_start(max(DATE_WINDOWS)),
+                    max_experience_months=max_experience(), exclude_statuses=NEVER_LISTED)
+
+    def listed_jobs(limit: int, sort: str = "score") -> tuple[list[dict[str, Any]], dict[str, int]]:
+        return search_jobs_page(db(), new_since=new_since(), sort=sort, limit=limit, **listed_filters())
 
     def visit_fields(visit: dict[str, Any] | None) -> dict[str, Any]:
         count = int((visit or {}).get("visit_count") or 0)
@@ -317,17 +343,9 @@ def create_app(config: Config) -> Flask:
     def overview(conn) -> dict[str, Any]:
         """Dashboard figures from real rows: listed eligible jobs (same rules as the Jobs list),
         their distribution, the most recently found ones, and a merged activity feed."""
-        rows, totals = listed_jobs(limit=2000)
-        dist: dict[str, dict[str, int]] = {"role": {}, "source": {}, "location": {}, "experience": {}}
-        for r in rows:
-            months = r.get("experience_months")
-            exp = "Not stated" if months is None else "0–1 years" if months <= 12 else "1–2 years"
-            for key, value in (("role", r.get("role_family") or "unclassified"),
-                               ("source", r.get("source") or "unknown"),
-                               ("location", r.get("country_eligibility") or "unclassified"),
-                               ("experience", exp)):
-                dist[key][value] = dist[key].get(value, 0) + 1
-        recent_rows, _ = listed_jobs(limit=6, sort="discovered")
+        recent_rows, totals = listed_jobs(limit=6, sort="discovered")
+        dist = listing_breakdown(conn, **listed_filters()) if totals["total"] else {
+            "role": {}, "source": {}, "location": {}, "experience": {}}
         activity = [{"kind": a["kind"], "at": a["at"], "job_id": a["job_id"], "title": a["title"],
                      "company": a["company"], "detail": f"opened {a['n']}×" if a["kind"] == "visit" else "saved"}
                     for a in recent_visits_and_saves(conn, limit=12)]
@@ -755,7 +773,34 @@ def create_app(config: Config) -> Flask:
                     "npm run build", 503, {"Content-Type": "text/plain; charset=utf-8"})
         candidate = (STATIC_DIR / path).resolve()
         if path and candidate.is_file() and STATIC_DIR.resolve() in candidate.parents:
-            return send_from_directory(STATIC_DIR, path)
-        return send_from_directory(STATIC_DIR, "index.html")
+            return static_file(path, candidate)
+        # The page itself must always be revalidated, so a rebuilt app is picked up at once.
+        resp = send_from_directory(STATIC_DIR, "index.html", max_age=0)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    # Built assets have content hashes in their names (index-3f2a.js), so they never change:
+    # cache them for a year and serve them gzip-compressed (about a third of the size).
+    gzip_cache: dict[str, tuple[float, bytes]] = {}
+
+    def static_file(path: str, file: Path):
+        hashed = path.startswith("assets/")
+        compressible = file.suffix in (".js", ".css", ".svg", ".json", ".html", ".txt", ".map")
+        if compressible and "gzip" in request.headers.get("Accept-Encoding", ""):
+            mtime = file.stat().st_mtime
+            cached = gzip_cache.get(path)
+            if not cached or cached[0] != mtime:
+                cached = (mtime, gzip.compress(file.read_bytes(), compresslevel=6))
+                gzip_cache[path] = cached
+            mime = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+            if mime.startswith("text/") or mime in ("application/javascript", "application/json"):
+                mime += "; charset=utf-8"
+            resp = app.response_class(cached[1], mimetype=None, headers={"Content-Type": mime})
+            resp.headers["Content-Encoding"] = "gzip"
+            resp.headers["Vary"] = "Accept-Encoding"
+        else:
+            resp = send_from_directory(STATIC_DIR, path)
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable" if hashed else "no-cache"
+        return resp
 
     return app

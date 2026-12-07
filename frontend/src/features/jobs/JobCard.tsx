@@ -8,7 +8,15 @@ import {
 import {
   LOCATION_CLASS_LABELS, ROLE_FAMILY_LABELS, formatDate, relativeDate, relativeTime, workModeLabel,
 } from "../../lib/format";
+import { prefetchApi } from "../../context";
+import { Pages } from "../../lib/pages";
 import type { JobListItem } from "../../types";
+
+/** Opening a job is the most likely next step: fetch its page code and data on hover / focus. */
+function prefetchJob(jobId: string) {
+  void Pages.JobDetail.preload().catch(() => undefined);
+  prefetchApi(`/jobs/${jobId}`);
+}
 
 const LOCATION_TONE: Record<string, "success" | "accent" | "info"> = {
   lahore_onsite: "success",
@@ -32,6 +40,8 @@ export const JobCard = memo(function JobCard({ job, sourceLabel, onVisit, onTogg
   const posted = job.posted_at ? `Posted ${relativeDate(job.posted_at)}` : "Post date unknown";
   return (
     <li
+      onMouseEnter={() => prefetchJob(job.job_id)}
+      onFocus={() => prefetchJob(job.job_id)}
       className={clsx(
         "group relative rounded-card border bg-surface shadow-card",
         "transition-[border-color,box-shadow,transform,background-color] duration-150 ease-out",

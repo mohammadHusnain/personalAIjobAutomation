@@ -8,6 +8,9 @@ import { m as motion } from "motion/react";
 import { Suspense, useEffect, useState } from "react";
 import { Link, NavLink, useLocation, useNavigate, useOutlet } from "react-router-dom";
 import { RefreshButton, RefreshProvider, RefreshStatusLine } from "../features/refresh/refresh";
+import { useScrollRestoration } from "../hooks/useScrollRestoration";
+import { PRELOAD_BY_PATH, preloadLikelyPages } from "../lib/pages";
+import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { useTheme, type ThemePref } from "../lib/theme";
 import { Drawer, IconButton, Menu, PageSkeleton, SearchField, Tooltip, TooltipProvider } from "./ui";
 
@@ -122,6 +125,8 @@ function SidebarNav({ collapsed, onNavigate, indicatorId }: { collapsed: boolean
                       to={to}
                       end={end}
                       onClick={onNavigate}
+                      onMouseEnter={() => void PRELOAD_BY_PATH[to]?.().catch(() => undefined)}
+                      onFocus={() => void PRELOAD_BY_PATH[to]?.().catch(() => undefined)}
                       aria-current={active ? "page" : undefined}
                       className={clsx(
                         "focus-ring relative flex h-9 items-center gap-3 rounded-control text-sm font-medium transition-colors duration-150",
@@ -205,7 +210,7 @@ function Header({ onMenu }: { onMenu: () => void }) {
   const title = match?.[1] ?? "Not found";
   const parent = match?.[2];
   return (
-    <header className="sticky top-0 z-30 border-b border-border bg-bg/85 backdrop-blur-md supports-[backdrop-filter]:bg-bg/70">
+    <header className="sticky top-0 z-30 border-b border-border bg-bg/95">
       <div className="mx-auto flex h-14 max-w-[1200px] items-center gap-3 px-4 sm:px-6 lg:px-8">
         <IconButton label="Open menu" size="sm" className="lg:hidden" onClick={onMenu}>
           <MenuIcon className="size-4" />
@@ -238,9 +243,8 @@ export function Layout() {
   const outlet = useOutlet();
 
   useEffect(() => setMobileOpen(false), [location.pathname]);
-  useEffect(() => {
-    window.scrollTo({ top: 0 });
-  }, [location.pathname]);
+  useScrollRestoration();
+  useEffect(() => preloadLikelyPages(), []);
 
   return (
     <TooltipProvider delayDuration={250}>
@@ -294,7 +298,9 @@ export function Layout() {
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
               >
-                <Suspense fallback={<PageSkeleton />}>{outlet}</Suspense>
+                <RouteErrorBoundary resetKey={location.pathname}>
+                  <Suspense fallback={<PageSkeleton />}>{outlet}</Suspense>
+                </RouteErrorBoundary>
               </motion.div>
             </main>
           </div>

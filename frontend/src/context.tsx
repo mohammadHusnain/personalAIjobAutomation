@@ -60,10 +60,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setTimeout(() => dismiss(id), kind === "error" ? 8000 : 5000);
   }, [dismiss]);
 
-  const bumpData = useCallback(() => {
-    clearApiCache();
-    setDataVersion((v) => v + 1);
-  }, []);
+  // Every mounted list refetches; cached data stays on screen meanwhile (no loading flash).
+  const bumpData = useCallback(() => setDataVersion((v) => v + 1), []);
 
   const runningTask = Object.values(tasks).find((t) => t.status === "running")?.name ?? null;
 
@@ -76,7 +74,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const res = task.result ?? {};
           if (task.status === "done") notify(describeDone(task), res.status === "failed" ? "error" : "success");
           else notify(`${name} failed: ${task.error}`, "error");
-          clearApiCache();
           setDataVersion((v) => v + 1);
         }
       }
@@ -153,21 +150,58 @@ export function AppProvider({ children }: { children: ReactNode }) {
 // ---------------------------------------------------------------------------------- data fetching
 // One small cache per path (stale-while-revalidate) and shared in-flight requests, so two
 // components asking for the same path make one request, and returning to a page shows its last
-// data instantly while it refreshes. bumpData() clears the cache after any change.
+// data instantly while it is fetched again. Every mount revalidates, so cached data is only ever
+// shown for the moment the fresh response takes; visits and saves patch cached copies directly
+// (patchCachedJobs) so a stale "View job" / unsaved state never flashes.
 
+const CACHE_MAX = 80;
 const cache = new Map<string, unknown>();
-const inflight = new Map<string, { promise: Promise<unknown>; controller: AbortController; users: number }>();
 
-export function clearApiCache() {
-  cache.clear();
+function cacheSet(path: string, value: unknown) {
+  cache.delete(path);            // re-insert = most recently used
+  cache.set(path, value);
+  if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
 }
+
+/** Apply a change to one job in every cached response that contains it. */
+export function patchCachedJobs(jobId: string, patch: Record<string, unknown>) {
+  const patchItems = (items: unknown) =>
+    Array.isArray(items)
+      ? items.map((i) => (i && typeof i === "object" && (i as { job_id?: string }).job_id === jobId ? { ...i, ...patch } : i))
+      : items;
+  for (const [path, value] of cache) {
+    if (!value || typeof value !== "object") continue;
+    const v = value as Record<string, unknown>;
+    let next: Record<string, unknown> | null = null;
+    if (Array.isArray(v.items)) next = { ...v, items: patchItems(v.items) };
+    if (Array.isArray(v.recent_jobs)) next = { ...(next ?? v), recent_jobs: patchItems(v.recent_jobs) };
+    if (v.job && typeof v.job === "object" && (v.job as { job_id?: string }).job_id === jobId) {
+      const visitKeys = ["visited", "visit_count", "first_visited_at", "last_visited_at"];
+      const visit = Object.fromEntries(Object.entries(patch).filter(([k]) => visitKeys.includes(k)));
+      next = {
+        ...(next ?? v),
+        ...(Object.keys(visit).length ? { visit: { ...(v.visit as object), ...visit } } : {}),
+        ...("saved" in patch ? { saved_at: patch.saved ? (patch.saved_at as string) ?? "" : "" } : {}),
+      };
+    }
+    if (next) cache.set(path, next);
+  }
+}
+
+/** Fetch a path into the cache ahead of time (e.g. a job's page when its card is hovered). */
+export function prefetchApi(path: string) {
+  if (cache.has(path) || inflight.has(path)) return;
+  const { promise, release } = fetchShared(path);
+  promise.catch(() => undefined).finally(release);
+}
+const inflight = new Map<string, { promise: Promise<unknown>; controller: AbortController; users: number }>();
 
 function fetchShared<T>(path: string): { promise: Promise<T>; release: () => void } {
   let entry = inflight.get(path);
   if (!entry) {
     const controller = new AbortController();
     const promise = api.get<T>(path, controller.signal).then((d) => {
-      cache.set(path, d);
+      cacheSet(path, d);
       return d;
     });
     const created = { promise: promise as Promise<unknown>, controller, users: 0 };
@@ -224,9 +258,6 @@ export function useApi<T>(path: string | null) {
     };
   }, [path, dataVersion, reloadKey]);
 
-  const reload = useCallback(() => {
-    if (path) cache.delete(path);
-    setReloadKey((k) => k + 1);
-  }, [path]);
+  const reload = useCallback(() => setReloadKey((k) => k + 1), []);
   return { data, setData, error, loading, reload };
 }

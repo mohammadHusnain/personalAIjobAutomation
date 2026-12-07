@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import { api, errorMessage } from "../api";
-import { clearApiCache, useApp } from "../context";
+import { patchCachedJobs, useApp } from "../context";
 import type { VisitInfo } from "../types";
 
 export const NOT_VISITED: VisitInfo = { visited: false, visit_count: 0, first_visited_at: "", last_visited_at: "" };
@@ -33,7 +33,7 @@ export function useJobActions(apply: (jobId: string, patch: JobPatch) => void) {
       try {
         const res = await api.postKeepalive<{ visit: VisitInfo }>(`/jobs/${encodeURIComponent(jobId)}/visit`);
         apply(jobId, res.visit);
-        clearApiCache();
+        patchCachedJobs(jobId, { ...res.visit });
       } catch (err) {
         apply(jobId, previous);
         notify(`Couldn't save that visit, so it isn't marked as visited. ${errorMessage(err)}`, "error");
@@ -50,7 +50,7 @@ export function useJobActions(apply: (jobId: string, patch: JobPatch) => void) {
         const path = `/jobs/${encodeURIComponent(jobId)}/save`;
         const res = next ? await api.post<SaveInfo>(path) : await api.del<SaveInfo>(path);
         apply(jobId, { saved: res.saved, saved_at: res.saved_at });
-        clearApiCache();
+        patchCachedJobs(jobId, { saved: res.saved, saved_at: res.saved_at });
         notify(next ? "Saved — find it under Saved jobs" : "Removed from saved jobs", "info");
       } catch (err) {
         apply(jobId, previous);
