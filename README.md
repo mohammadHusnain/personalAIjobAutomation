@@ -14,7 +14,9 @@ Your browser opens at http://127.0.0.1:8765 with the dashboard. Keep the termina
 
 From the web app you can run discovery, score jobs with Claude (export → paste into a Claude chat → import the reply), review each job's details and links, prepare and approve an application, open the company's application page, and record what you submitted. The app runs only on your computer and never submits or sends anything on your behalf.
 
-**Changing the UI** (needs Node.js): `cd frontend && npm install && npm run dev` for live reload at http://localhost:5173 (keep `python -m jobsearch ui` running for the API), then `npm run build` to update the built app in `jobsearch/web/static/`.
+Pages: **Overview**, **Discover** (all filters combine; a filter sheet on phones), **Saved** (bookmarks, separate from the application workflow), **Visited** (postings you opened), **AI Matches** (Claude scores, shown apart from eligibility, plus the scoring flow), **Applications**, **Companies**, **Reports**, **Sources** and **Settings** (read-only rules, schedule and refresh history). Light and dark themes follow Windows; switch with the icon at the top right.
+
+**Changing the UI** (needs Node.js): `cd frontend && npm install && npm run dev` for live reload at http://localhost:5173 (keep `python -m jobsearch ui` running for the API), then `npm run build` to update the built app in `jobsearch/web/static/`. Frontend tests: `npm test`. Design tokens (colors for both themes, radii, shadows) live in `frontend/src/index.css`; shared components in `frontend/src/components/ui/`.
 
 Every feature is also available from the terminal: `python -m jobsearch --help`.
 
