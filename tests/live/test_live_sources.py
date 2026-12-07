@@ -26,6 +26,10 @@ from jobsearch.sources.mustakbil import MustakbilAdapter
 from jobsearch.sources.normalize import validate_url
 from jobsearch.sources.transform import raw_to_job
 from jobsearch.sources.workable import WorkableAdapter
+from jobsearch.sources.ashby import AshbyAdapter
+from jobsearch.sources.recruitee import RecruiteeAdapter
+from jobsearch.sources.remotive import RemotiveAdapter
+from jobsearch.sources.smartrecruiters import SmartRecruitersAdapter
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("JOBSEARCH_LIVE") != "1", reason="live network tests; set JOBSEARCH_LIVE=1"
@@ -168,3 +172,37 @@ def test_LIVE_06_full_pipeline_real_discovery(tmp_project):
     r = _cli("sources", "test", cwd=tmp_project)
     print(r.stdout)
     assert "mustakbil" in r.stdout and "workable" in r.stdout
+
+
+def test_LIVE_07_ashby_supabase(tmp_path):
+    """Ashby API | configured board 'supabase' | real JSON parses into normalized jobs with https links"""
+    adapter = AshbyAdapter(http_client=_http(tmp_path), config=_cfg(
+        [{"name": "Supabase", "careers_url": "https://jobs.ashbyhq.com/supabase"}]))
+    _assert_normalized(asyncio.run(adapter.fetch()), "ashby")
+
+
+def test_LIVE_08_recruitee_hostaway(tmp_path):
+    """Recruitee API | configured subdomain 'hostaway' | real JSON parses into normalized jobs"""
+    adapter = RecruiteeAdapter(http_client=_http(tmp_path), config=_cfg(
+        [{"name": "Hostaway", "careers_url": "https://hostaway.recruitee.com"}]))
+    _assert_normalized(asyncio.run(adapter.fetch()), "recruitee")
+
+
+def test_LIVE_09_remotive_single_request(tmp_path):
+    """Remotive API (max ~4 calls/day!) | one category fetch | real JSON; jobs link back to remotive.com"""
+    cfg = _cfg()
+    cfg.profile.positioning = ["Full-Stack Engineer", "Frontend Engineer"]
+    cfg.profile.skills = {"frontend": ["React", "Next.js"], "backend": ["Node.js", "Python"]}
+    listings = asyncio.run(RemotiveAdapter(http_client=_http(tmp_path), config=cfg).fetch())
+    if listings:
+        jobs = _assert_normalized(listings, "remotive")
+        assert all(j.official_job_url.startswith("https://remotive.com/") for j in jobs)
+
+
+def test_LIVE_10_smartrecruiters_respects_robots(tmp_path):
+    """SmartRecruiters | robots.txt disallows non-LinkedIn agents | adapter fails loudly, no API call made"""
+    from jobsearch.sources.base import SourceUnavailableError
+    adapter = SmartRecruitersAdapter(http_client=_http(tmp_path), config=_cfg(
+        [{"name": "Devsinc", "careers_url": "https://careers.smartrecruiters.com/devsinc"}]))
+    with pytest.raises(SourceUnavailableError, match="robots"):
+        asyncio.run(adapter.fetch())

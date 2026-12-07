@@ -98,6 +98,11 @@ def _date_part(value: Any) -> str:
     return str(value)[:10] if value else ""
 
 
+def _job_id_from_url(url: str) -> str:
+    m = re.search(r"/jobs/job/(\d+)", url)
+    return m.group(1) if m else ""
+
+
 def is_expired(valid_through: str, today: date | None = None) -> bool:
     """True if a JobPosting validThrough date is before today."""
     if not valid_through:
@@ -123,13 +128,14 @@ def parse_job_posting(html: str, page_url: str) -> RawListing | None:
         title_raw=str(posting.get("title", "")),
         location_raw=_location(posting),
         url=str(posting.get("url") or page_url),
-        posted_date_raw=_date_part(posting.get("datePosted")),
+        posted_date_raw=str(posting.get("datePosted") or ""),
         description_raw=str(posting.get("description", "") or ""),
         work_mode_raw="remote" if remote else "",
         experience_raw=_experience(posting),
         salary_raw=_salary(posting),
         extra={
             "valid_through": _date_part(posting.get("validThrough")),
+            "source_job_id": _job_id_from_url(str(posting.get("url") or page_url)),
             "employment_type": posting.get("employmentType", ""),
         },
     )

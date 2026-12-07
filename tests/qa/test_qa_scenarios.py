@@ -32,7 +32,7 @@ from jobsearch.sources.base import SourceUnavailableError
 from jobsearch.sources.http_client import ResponseCache
 from jobsearch.tracker import GatedTransitionError, transition_job
 
-from .conftest import BY_KEY, DATASET, discover, job_id_for, simulated_reply
+from .conftest import BY_KEY, DATASET, QA_NOW, discover, job_id_for, simulated_reply
 
 PKG = Path(jobsearch.__file__).resolve().parent
 
@@ -230,10 +230,14 @@ class TestPhase3:
         """Structural safety | jobsearch modules except sources/http_client | no mail/browser/network imports"""
         forbidden = {"smtplib", "webbrowser", "selenium", "playwright", "requests", "httpx",
                      "socket", "urllib.request", "subprocess", "email.mime"}
-        allowed_network = {"http_client.py"}
+        # http_client: the only outbound fetcher. web/launch: opens the local UI only
+        # (it refuses non-127.0.0.1/localhost URLs; see test below). scheduler_windows: runs
+        # only 'schtasks' to register the refresh task (see test_scheduler_windows.py).
+        allowed = {PKG / "sources" / "http_client.py", PKG / "web" / "launch.py",
+                   PKG / "scheduler_windows.py"}
         offenders = []
         for path in PKG.rglob("*.py"):
-            if path.name in allowed_network:
+            if path in allowed:
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
@@ -247,6 +251,17 @@ class TestPhase3:
                                                              "playwright", "requests", "socket"}:
                         offenders.append(f"{path.name}: {n}")
         assert offenders == []
+
+    def test_QA_P3_06_ui_launcher_opens_only_local_urls(self, monkeypatch):
+        """Browser launcher scope | external and local URLs | only http://127.0.0.1/localhost opened"""
+        from jobsearch.web import launch
+        opened: list[str] = []
+        monkeypatch.setattr(launch.webbrowser, "open", opened.append)
+        launch.open_local_ui("http://127.0.0.1:8765")
+        for url in ["https://evil.example", "http://127.0.0.1.evil.example:80", "file:///C:/x"]:
+            with pytest.raises(ValueError):
+                launch.open_local_ui(url)
+        assert opened == ["http://127.0.0.1:8765"]
 
 
 # ===========================================================================
@@ -310,12 +325,13 @@ class TestEdgeCases:
         assert job.salary == ""
 
     def test_QA_EDGE_08_ambiguous_experience(self, qa_cfg, qa_conn):
-        """Ambiguous range | '1-3 years' / '2+ years' / unstated | strict PRD: upper bound 3 blocks; 2+ and unstated pass"""
+        """Ambiguous range | '1-3 years' / '2+ years' / unstated | upper bound 3 blocks; '2+' blocks (more than 2, user rule 2026-12-07); unstated is not a blocker"""
         discover(qa_cfg, qa_conn, [BY_KEY["ambiguous"], BY_KEY["company_age"]])
         assert check_hard_blockers(get_job(qa_conn, job_id_for(qa_conn, "ambiguous")), qa_cfg)
         assert not check_hard_blockers(get_job(qa_conn, job_id_for(qa_conn, "company_age")), qa_cfg)
         from jobsearch.models import Job
-        assert not check_hard_blockers(Job("x", "k", "c", "t", experience_range="2+ years"), qa_cfg)
+        assert check_hard_blockers(Job("x", "k", "c", "t", experience_range="2+ years"), qa_cfg)
+        assert not check_hard_blockers(Job("x", "k", "c", "t", experience_range="2 years"), qa_cfg)
 
     def test_QA_EDGE_09_international_remote_excluding_pakistan(self, qa_cfg, qa_conn):
         """Region-locked remote | 'US only', 'authorized to work in the United States' | blocked; worldwide remote passes"""
@@ -547,7 +563,9 @@ class TestSecurity:
                         offenders.append(f"{path.name}:{node.lineno}")
                     if isinstance(arg, ast.JoinedStr):
                         names = {n.id for n in ast.walk(arg) if isinstance(n, ast.Name)}
-                        if names - {"cols", "placeholders", "where", "clause"}:
+                        # order_by: chosen from the fixed db._SORTS mapping (never request text).
+                        # joins: a constant JOIN string in db.search_jobs_page.
+                        if names - {"cols", "placeholders", "where", "clause", "order_by", "joins"}:
                             offenders.append(f"{path.name}:{node.lineno} {names}")
         assert offenders == []
 
@@ -566,3 +584,101 @@ class TestSecurity:
         hits = [str(p) for r in roots for p in r.rglob("*") if p.suffix in {".py", ".yaml", ".yml"}
                 and pattern.search(p.read_text(encoding="utf-8"))]
         assert hits == []
+
+
+# ===========================================================================
+# Strict eligibility (2026-12-07) — role / location / 0-2 years, real settings.yaml
+# ===========================================================================
+
+STRICT_EXPECT = {
+    # key: (decision, first failed rule or location class)
+    "junior_se": ("eligible", "lahore_onsite"), "frontend": ("eligible", "lahore_hybrid"),
+    "react": ("eligible", "lahore_onsite"), "remote_ok": ("eligible", "remote_pk"),
+    "company_age": ("eligible", "lahore_onsite"), "dup_a": ("eligible", "lahore_onsite"),
+    "dup_b": ("eligible", "lahore_onsite"), "injection": ("eligible", "lahore_onsite"),
+    "missing_desc": ("unverified", "date"),     # no posting date: can't be placed in a date window
+    "bad_url": ("unverified", "role"),          # generic title, vague description
+    "fullstack": ("rejected", "location"),      # Islamabad onsite
+    "mern": ("rejected", "location"),           # Karachi onsite
+    "ai_engineer": ("rejected", "role"),        # AI/ML is outside the four categories
+    "ai_product": ("rejected", "role"),
+    "remote_us_only": ("rejected", "location"),
+    "senior": ("rejected", "role"),
+    "to_range": ("rejected", "experience"),     # 2 to 4 years
+    "formula": ("rejected", "role"),
+    "ambiguous": ("rejected", "location"),      # Rawalpindi (and 1-3 years)
+    "unrelated": ("rejected", "role"),          # Accountant
+}
+
+
+class TestStrictEligibility:
+    @pytest.mark.parametrize("key", list(STRICT_EXPECT))
+    def test_QA_STRICT_01_dataset_verdicts(self, strict_cfg, key):
+        """Each dataset job under the user's rules | 20 fixture jobs | eligible / unverified / rejected as expected"""
+        from jobsearch.eligibility import evaluate
+        from jobsearch.sources.transform import raw_to_job
+        from .conftest import raw_from
+        v = evaluate(raw_to_job(raw_from(BY_KEY[key])), strict_cfg, QA_NOW)
+        decision, detail = STRICT_EXPECT[key]
+        assert v.decision == decision, (key, v.summary)
+        if decision == "eligible":
+            assert v.location_class == detail and v.category
+        elif decision == "rejected":
+            assert v.rejections[0][0] == detail, (key, v.rejections)
+        else:
+            assert v.unverified[0][0] == detail
+
+    def test_QA_STRICT_02_discover_stores_only_eligible(self, strict_cfg, tmp_project):
+        """Strict discovery | 20 listings, 4 sources | 10 filtered (not stored), 7 New + 2 Unverified, duplicate still merged"""
+        conn = get_connection(strict_cfg.db_path)
+        migrate(conn)
+        result = discover(strict_cfg, conn, DATASET)
+        assert result.total_fetched == 20
+        assert result.total_filtered == 10
+        assert result.filtered == {"role": 5, "location": 4, "experience": 1}
+        assert result.total_new == 9 and result.total_unverified == 2 and result.total_duplicate == 1
+        assert {r[0] for r in conn.execute("SELECT status FROM jobs")} == {"New", "Unverified"}
+        jid = job_id_for(conn, "dup_a")
+        assert jid == job_id_for(conn, "dup_b")
+        assert get_job(conn, job_id_for(conn, "frontend")).country_eligibility == "lahore_hybrid"
+        assert job_id_for(conn, "unrelated") is None and job_id_for(conn, "mern") is None
+        conn.close()
+
+    def test_QA_STRICT_03_ai_score_cannot_override(self, strict_cfg, qa_cfg):
+        """Old data + high SIMULATED scores | off-target jobs stored before the rules, scored 75-88 | import forces Ineligible + 'Do not prioritize'"""
+        conn = get_connection(strict_cfg.db_path)
+        migrate(conn)
+        discover(qa_cfg, conn, DATASET)                      # stored without strict rules
+        jobs = list_unevaluated_jobs(conn, status="New", limit=500)
+        reply = simulated_reply(conn, [j.job_id for j in jobs])
+        for entry in reply:                                   # Claude rates everything highly
+            entry.update({d: 90 for d in ("role_fit", "experience_fit", "technical_fit", "location_fit",
+                                          "seniority_fit", "freshness_evidence", "company_quality")})
+            entry["hard_blockers"] = ""
+        import_eval_results(conn, reply, strict_cfg)
+        for key in ("ai_engineer", "mern", "fullstack", "unrelated", "formula"):
+            jid = job_id_for(conn, key)
+            assert get_job(conn, jid).status == JobStatus.Ineligible.value, key
+            assert get_evaluation(conn, jid).fit_band == FitBand.SKIP.value, key
+        ranked = {j.job_id for j, _ in list_ranked_jobs(conn, limit=100)}
+        assert job_id_for(conn, "react") in ranked and job_id_for(conn, "mern") not in ranked
+        conn.close()
+
+    def test_QA_STRICT_04_recheck_existing_data_keeps_history(self, strict_cfg, qa_cfg):
+        """Re-evaluate stored jobs | 19 jobs stored pre-rules, one off-target job already Applied | irrelevant New -> Ineligible, Applied untouched, nothing deleted"""
+        from jobsearch.discovery import recheck_jobs
+        conn = get_connection(strict_cfg.db_path)
+        migrate(conn)
+        discover(qa_cfg, conn, DATASET)
+        applied = _to_approved(qa_cfg, conn, "mern")          # Karachi job the user already pursued
+        record_application(conn, applied, channel="portal", confirmation="QA-1")
+        before = count_jobs(conn)
+        result = recheck_jobs(strict_cfg, conn)
+        assert count_jobs(conn) == before
+        assert get_job(conn, applied).status == JobStatus.Applied.value
+        assert get_application(conn, applied) is not None
+        assert get_job(conn, job_id_for(conn, "unrelated")).status == JobStatus.Ineligible.value
+        assert get_job(conn, job_id_for(conn, "bad_url")).status == JobStatus.Unverified.value
+        assert get_job(conn, job_id_for(conn, "react")).status == JobStatus.New.value
+        assert result.to_ineligible == 9 and result.to_unverified == 2  # bad_url (role), missing_desc (date)
+        conn.close()

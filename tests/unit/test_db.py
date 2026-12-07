@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from jobsearch.db import (
+    MIGRATIONS,
     count_jobs,
     get_connection,
     get_job,
@@ -76,13 +77,13 @@ class TestMigrations:
                    "companies", "sources", "status_log", "schema_version"]:
             assert table_exists(tmp_db, t), f"Missing table: {t}"
 
-    def test_schema_version_is_1(self, tmp_db):
-        assert schema_version(tmp_db) == 1
+    def test_schema_version_is_latest(self, tmp_db):
+        assert schema_version(tmp_db) == len(MIGRATIONS)
 
     def test_migrate_idempotent(self, tmp_db):
         migrate(tmp_db)
         migrate(tmp_db)
-        assert schema_version(tmp_db) == 1
+        assert schema_version(tmp_db) == len(MIGRATIONS)
 
     def test_schema_version_before_migrate(self, tmp_path: Path):
         conn = get_connection(tmp_path / "empty.db")
@@ -277,3 +278,75 @@ class TestTableExists:
 
     def test_nonexistent_table(self, tmp_db):
         assert table_exists(tmp_db, "nonexistent") is False
+
+
+class TestMigrationV2:
+    """A v1 database with real data upgrades in place; nothing is lost."""
+
+    def test_v1_to_v2_backfills_and_preserves_history(self, tmp_path):
+        import sqlite3
+        from jobsearch.db import MIGRATIONS, _apply_script
+        path = tmp_path / "old.db"
+        raw = sqlite3.connect(str(path))
+        raw.row_factory = sqlite3.Row
+        raw.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+        _apply_script(raw, MIGRATIONS[0])
+        raw.execute("INSERT INTO schema_version VALUES (1, '2026-12-01')")
+        raw.execute("INSERT INTO jobs (job_id, dedup_key, company, title, posted_date, official_job_url, "
+                    "discovered_at, status) VALUES ('a', 'k', 'Acme', 'Dev', '2026-12-01', "
+                    "'https://x.example/j/1?utm_source=z', '2026-12-02T00:00:00+00:00', 'Applied')")
+        raw.execute("INSERT INTO applications (job_id, channel, submission_confirmation) VALUES ('a', 'portal', 'C1')")
+        raw.execute("INSERT INTO status_log (job_id, from_status, to_status, at) VALUES ('a', 'New', 'Applied', 'x')")
+        raw.commit(); raw.close()
+
+        conn = get_connection(path)
+        migrate(conn)
+        assert schema_version(conn) == len(MIGRATIONS)
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = 'a'").fetchone()
+        assert row["posted_at"] == "2026-11-30T19:00:00+00:00" and row["posted_precision"] == "date"
+        assert row["canonical_url"] == "https://x.example/j/1" and row["status"] == "Applied"
+        assert conn.execute("SELECT submission_confirmation FROM applications").fetchone()[0] == "C1"
+        assert conn.execute("SELECT COUNT(*) FROM status_log").fetchone()[0] == 1
+        migrate(conn)                       # idempotent
+        assert schema_version(conn) == len(MIGRATIONS)
+        conn.close()
+
+    def test_interrupted_v2_can_rerun(self, tmp_path):
+        from jobsearch.db import MIGRATIONS, _apply_script
+        conn = get_connection(tmp_path / "x.db")
+        conn.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+        _apply_script(conn, MIGRATIONS[0])
+        conn.execute("INSERT INTO schema_version VALUES (1, 'x')")
+        conn.execute("ALTER TABLE jobs ADD COLUMN source_job_id TEXT DEFAULT ''")   # half-applied v2
+        conn.commit()
+        migrate(conn)
+        assert schema_version(conn) == len(MIGRATIONS)
+        conn.close()
+
+
+def test_concurrent_first_migrations_apply_once(tmp_path):
+    """Scheduled refresh and web app opening a fresh/old DB at the same moment."""
+    import threading
+    path = tmp_path / "race.db"
+    errors: list[Exception] = []
+    barrier = threading.Barrier(4, timeout=60)
+
+    def worker():
+        try:
+            conn = get_connection(path)
+            barrier.wait()
+            migrate(conn)
+            conn.close()
+        except Exception as exc:  # pragma: no cover - the assertion below reports it
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert errors == []
+    conn = get_connection(path)
+    assert [r[0] for r in conn.execute("SELECT version FROM schema_version ORDER BY version")] == list(range(1, len(MIGRATIONS) + 1))
+    conn.close()

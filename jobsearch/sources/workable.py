@@ -53,6 +53,7 @@ def to_raw_listing(company: str, job: dict[str, Any]) -> RawListing:
         extra={
             "apply_url": str(job.get("application_url") or ""),
             "workable_shortcode": job.get("shortcode", ""),
+            "source_job_id": str(job.get("shortcode") or ""),
             "employment_type": job.get("employment_type", ""),
             "department": job.get("department", ""),
         },
@@ -80,7 +81,7 @@ class WorkableAdapter(SourceAdapter):
         for company, slug in self._accounts:
             try:
                 body = await self._http.get(
-                    _API_URL.format(slug=slug), "workable", cache_category="company_pages"
+                    _API_URL.format(slug=slug), "workable", cache_category="boards"
                 )
                 data = json.loads(body)
                 jobs = data.get("jobs") if isinstance(data, dict) else None

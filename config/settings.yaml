@@ -18,22 +18,49 @@ filters:
   if_experience_unstated: entry_level_only
   location_priority:
     - Lahore
-    - Islamabad
-    - Rawalpindi
-    - Karachi
-    - other_pk
     - remote_pk_eligible
   remote_requires_pakistan_eligible: true
+  # Strict eligibility (jobsearch/eligibility.py). Discovery drops jobs that fail any rule:
+  #   roles: frontend / backend / full-stack / product engineering only (no management, sales,
+  #          CS, talent, legal, security, QA, DevOps, data/AI/ML, mobile; no senior/lead/staff)
+  #   location: onsite only in onsite_city; hybrid only in onsite_city; remote only if open to Pakistan
+  #   experience: max experience_months_max; "2+ years" counts as more than 2
+  # Jobs that can't be confirmed (e.g. plain "Remote", experience not stated) are stored as
+  # Unverified and kept out of the main lists. Set strict_eligibility: false to turn this off.
+  strict_eligibility: true
+  onsite_city: Lahore
+  allow_lahore_hybrid: true
+  # Search terms for the manual search links (Rozee, LinkedIn, Indeed).
+  search_roles:
+    - Junior Frontend Developer
+    - React Developer
+    - Next.js Developer
+    - Junior Backend Developer
+    - Node.js Developer
+    - Junior Full Stack Developer
+    - MERN Stack Developer
+    - Product Engineer
+    - Software Development Engineer
 
 cache:
   ttl_hours:
-    listings: 12
-    company_pages: 48
+    listings: 1.75      # portal listing pages (Mustakbil): fresh on every 2-hour refresh
+    boards: 1.75        # ATS board lists (Greenhouse, Lever, Workable, Ashby, Recruitee)
+    company_pages: 48   # job detail pages and robots.txt
+    remotive: 6         # Remotive terms: max ~4 fetches/day (6h is also enforced in code)
   directory: "data/cache"
 
 rate_limit:
   min_interval_seconds: 2
-  max_requests_per_run: 60
+  max_requests_per_run: 120
+
+# Automatic refresh (python -m jobsearch refresh; scheduled by: python -m jobsearch schedule install)
+refresh:
+  interval_hours: 2          # runs at 00:00, 02:00, 04:00 ... in the timezone below
+  timezone: Asia/Karachi     # used for the schedule and for date-only postings (00:00 that day)
+  max_age_days: 30           # postings older than this are never stored or shown as eligible
+  default_window_days: 1     # Jobs page default: last 24 hours
+  lease_minutes: 30          # a refresh with no heartbeat for this long is treated as crashed
 
 storage:
   db_path: "data/jobsearch.db"

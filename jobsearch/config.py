@@ -139,6 +139,18 @@ class SettingsConfig:
     rate_limit: dict[str, Any]
     storage: dict[str, Any]
     reporting: dict[str, Any]
+    refresh: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def timezone(self) -> str:
+        """IANA timezone for the refresh schedule and date-only postings."""
+        tz = self.refresh.get("timezone") if isinstance(self.refresh, dict) else None
+        return tz if isinstance(tz, str) and tz else "Asia/Karachi"
+
+    @property
+    def max_age_days(self) -> int:
+        days = self.refresh.get("max_age_days", 30) if isinstance(self.refresh, dict) else 30
+        return min(int(days), 30)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> SettingsConfig:
@@ -154,6 +166,7 @@ class SettingsConfig:
             rate_limit=d.get("rate_limit", {}),
             storage=d.get("storage", {}),
             reporting=d.get("reporting", {}),
+            refresh=d.get("refresh", {}) or {},
         )
 
 
@@ -207,5 +220,10 @@ def load_config(root: Path | None = None) -> Config:
         raise ConfigError(
             f"experience_months_max cannot exceed 24 (got {exp_max})"
         )
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(settings.timezone)
+    except Exception as exc:
+        raise ConfigError(f"refresh.timezone '{settings.timezone}' is not a valid timezone") from exc
 
     return Config(profile=profile, sources=sources, settings=settings, root=root)

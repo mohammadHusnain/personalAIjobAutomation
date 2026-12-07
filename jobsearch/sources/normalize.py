@@ -151,6 +151,80 @@ def normalize_date(raw: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Posting timestamp (with precision)
+# ---------------------------------------------------------------------------
+
+PRECISION_DATETIME, PRECISION_DATE, PRECISION_UNKNOWN = "datetime", "date", "unknown"
+
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_EPOCH_RE = re.compile(r"^\d{10}(\d{3})?$")
+
+
+def normalize_timestamp(raw: str, tz_name: str = "Asia/Karachi") -> tuple[str, str]:
+    """Parse a posting date/time into (UTC ISO string, precision).
+
+    - Full timestamps keep their time; a missing offset is taken as UTC (what the APIs use).
+    - Date-only values become 00:00 on that date in tz_name (the earliest possible moment,
+      so a date-only job never looks newer than it can be).
+    - Anything unparsable returns ("", "unknown"). Nothing is guessed.
+    """
+    from datetime import timezone as _tz
+    from zoneinfo import ZoneInfo
+
+    s = (raw or "").strip()
+    if not s:
+        return "", PRECISION_UNKNOWN
+    if _EPOCH_RE.match(s):
+        n = int(s)
+        dt = datetime.fromtimestamp(n / 1000 if len(s) == 13 else n, tz=_tz.utc)
+        return dt.isoformat(timespec="seconds"), PRECISION_DATETIME
+    if "T" in s or re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}", s):
+        cleaned = re.sub(r"\s+UTC$", "+00:00", s.replace("Z", "+00:00"))
+        try:
+            dt = datetime.fromisoformat(cleaned.replace(" ", "T", 1))
+        except ValueError:
+            dt = None
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_tz.utc)
+            return dt.astimezone(_tz.utc).isoformat(timespec="seconds"), PRECISION_DATETIME
+    day = s[:10] if _DATE_ONLY_RE.match(s[:10]) else normalize_date(s)
+    if not day:
+        return "", PRECISION_UNKNOWN
+    try:
+        local = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo(tz_name))
+    except (ValueError, KeyError):
+        return "", PRECISION_UNKNOWN
+    return local.astimezone(_tz.utc).isoformat(timespec="seconds"), PRECISION_DATE
+
+
+# ---------------------------------------------------------------------------
+# Canonical URL (for dedup)
+# ---------------------------------------------------------------------------
+
+_TRACKING_PARAMS = re.compile(r"^(utm_\w+|gh_src|ref|refid|source|src|trk|trackingid|lever-source|lever-via|"
+                              r"fbclid|gclid|mc_cid|mc_eid)$", re.IGNORECASE)
+
+
+def canonicalize_url(url: str) -> str:
+    """Stable form of a posting URL: lowercase scheme/host, no fragment, no tracking params,
+    no trailing slash. Returns '' for invalid URLs."""
+    from urllib.parse import parse_qsl, urlencode, urlunparse
+
+    valid = validate_url(url or "")
+    if not valid:
+        return ""
+    p = urlparse(valid)
+    query = urlencode(sorted((k, v) for k, v in parse_qsl(p.query, keep_blank_values=False)
+                             if not _TRACKING_PARAMS.match(k)))
+    path = p.path.rstrip("/") or "/"
+    host = p.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return urlunparse((p.scheme.lower(), host, path, "", query, ""))
+
+
+# ---------------------------------------------------------------------------
 # Description
 # ---------------------------------------------------------------------------
 

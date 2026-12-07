@@ -20,7 +20,7 @@ def _cell(text: str) -> str:
 def _jobs_discovered_since(conn: sqlite3.Connection, start: str) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT job_id, company, title, location FROM jobs "
-        "WHERE substr(discovered_at, 1, 10) >= ? ORDER BY discovered_at DESC",
+        "WHERE date(discovered_at, 'localtime') >= ? ORDER BY discovered_at DESC",
         (start,),
     ).fetchall()
 
@@ -29,7 +29,7 @@ def _status_changes_since(conn: sqlite3.Connection, start: str) -> list[sqlite3.
     return conn.execute(
         "SELECT s.job_id, s.from_status, s.to_status, s.at, j.company, j.title "
         "FROM status_log s INNER JOIN jobs j ON s.job_id = j.job_id "
-        "WHERE substr(s.at, 1, 10) >= ? ORDER BY s.id",
+        "WHERE date(s.at, 'localtime') >= ? ORDER BY s.id",
         (start,),
     ).fetchall()
 
@@ -101,7 +101,7 @@ def build_weekly_report(conn: sqlite3.Connection, today: date | None = None) -> 
 
     discovered = len(_jobs_discovered_since(conn, start))
     evaluated = conn.execute(
-        "SELECT COUNT(*) FROM evaluation WHERE substr(evaluated_at, 1, 10) >= ?",
+        "SELECT COUNT(*) FROM evaluation WHERE date(evaluated_at, 'localtime') >= ?",
         (start,),
     ).fetchone()[0]
 
@@ -127,7 +127,7 @@ def build_weekly_report(conn: sqlite3.Connection, today: date | None = None) -> 
 
     band_rows = conn.execute(
         "SELECT fit_band, COUNT(*) AS n FROM evaluation "
-        "WHERE substr(evaluated_at, 1, 10) >= ? GROUP BY fit_band",
+        "WHERE date(evaluated_at, 'localtime') >= ? GROUP BY fit_band",
         (start,),
     ).fetchall()
     bands = {r["fit_band"]: r["n"] for r in band_rows}

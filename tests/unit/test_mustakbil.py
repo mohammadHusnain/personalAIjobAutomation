@@ -67,7 +67,7 @@ class TestParsers:
         assert raw.work_mode_raw == "remote"
         assert raw.experience_raw == "60 months"
         assert raw.salary_raw.startswith("USD 3000-8000")
-        assert raw.posted_date_raw == "2026-12-04"
+        assert raw.posted_date_raw == "2026-12-04T14:37:23+00:00"  # full datePosted kept (v2)
         assert raw.extra["valid_through"] == "2027-03-05"
 
     def test_real_detail_normalizes_and_blocks_on_experience(self):

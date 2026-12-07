@@ -23,6 +23,9 @@ USER_AGENT = "jobsearch-cli/0.1 (personal job search tool)"
 # Response cache — file-based JSON with per-category TTL
 # ---------------------------------------------------------------------------
 
+_MIN_TTL_HOURS = {"remotive": 6}
+
+
 class ResponseCache:
     """File-based HTTP response cache."""
 
@@ -35,6 +38,9 @@ class ResponseCache:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.ttl_seconds = {k: v * 3600 for k, v in ttl_config.items()}
+        # Source terms that must hold whatever the settings say (Remotive: max ~4 fetches/day).
+        for category, hours in _MIN_TTL_HOURS.items():
+            self.ttl_seconds[category] = max(self.ttl_seconds.get(category, 0), hours * 3600)
 
     def _key(self, url: str) -> str:
         return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]

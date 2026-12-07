@@ -57,7 +57,7 @@ class GreenhouseAdapter(SourceAdapter):
             url = _API_URL.format(token=token)
             try:
                 body = await self._http.get(
-                    url, "greenhouse", cache_category="company_pages"
+                    url, "greenhouse", cache_category="boards"
                 )
                 data = json.loads(body)
                 jobs = data.get("jobs", [])
@@ -74,10 +74,14 @@ class GreenhouseAdapter(SourceAdapter):
                         title_raw=job.get("title", ""),
                         location_raw=loc.get("name", ""),
                         url=job.get("absolute_url", ""),
-                        posted_date_raw=job.get("updated_at", ""),
+                        # first_published is the posting date; updated_at is only the last
+                        # edit, so it is never used as the posted date.
+                        posted_date_raw=str(job.get("first_published") or ""),
                         description_raw=job.get("content", ""),
                         extra={
                             "greenhouse_id": job.get("id"),
+                            "source_job_id": str(job.get("id") or ""),
+                            "updated_at": job.get("updated_at", ""),
                             "departments": departments,
                         },
                     )

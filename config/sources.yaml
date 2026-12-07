@@ -68,6 +68,56 @@ sources:
     priority: 3
     fallback: null
 
+  - name: ashby
+    display_name: "Ashby (public job boards)"
+    source_type: ats_public
+    access_method: free_api
+    docs_url: "https://developers.ashbyhq.com/docs/public-job-posting-api"
+    free_quota: "Free public posting API — no key"
+    terms_attribution: "Public job board API"
+    enabled: true
+    priority: 3
+    fallback: null
+
+  # Disabled: https://api.smartrecruiters.com/robots.txt (checked 2026-12-07) allows only
+  # LinkedInBot and disallows every other agent. The shared HTTP client honours robots.txt,
+  # so enabling this just reports a robots error. Re-check robots.txt before enabling.
+  - name: smartrecruiters
+    display_name: "SmartRecruiters (public postings)"
+    source_type: ats_public
+    access_method: free_api
+    docs_url: "https://developers.smartrecruiters.com/docs/posting-api"
+    free_quota: "Free public posting API — no key"
+    terms_attribution: "Public posting API; robots.txt currently disallows non-LinkedIn agents"
+    enabled: false
+    priority: 3
+    fallback: null
+
+  - name: recruitee
+    display_name: "Recruitee (public career sites)"
+    source_type: ats_public
+    access_method: free_api
+    docs_url: "https://docs.recruitee.com/reference/offers"
+    free_quota: "Free public offers API — no key"
+    terms_attribution: "Public career site API"
+    enabled: true
+    priority: 3
+    fallback: null
+
+  # Remote-jobs aggregator. Terms: max ~4 fetches/day, link back to the Remotive job URL and
+  # credit Remotive, don't republish to other job sites. One request per run, cached 12h.
+  # Free API returned only 14 jobs in total on 2026-12-07 (jobs are delayed 24h).
+  - name: remotive
+    display_name: "Remotive (remote jobs)"
+    source_type: aggregator
+    access_method: free_api
+    docs_url: "https://remotive.com/api-documentation"
+    free_quota: "Max ~4 requests/day; 2 requests/minute"
+    terms_attribution: "Link back to the Remotive job URL and mention Remotive as the source"
+    enabled: true
+    priority: 3
+    fallback: null
+
   - name: linkedin
     display_name: "LinkedIn Jobs"
     source_type: big_board
@@ -90,9 +140,39 @@ sources:
     priority: 4
     fallback: manual
 
-# Supported automatic boards: boards.greenhouse.io/<token>, jobs.lever.co/<slug>,
-# apply.workable.com/<account>. Other careers pages are recorded for manual checking.
+# Supported automatic boards (careers_url formats):
+#   boards.greenhouse.io/<token>      jobs.lever.co/<slug>        apply.workable.com/<account>
+#   jobs.ashbyhq.com/<board>          <company>.recruitee.com     careers.smartrecruiters.com/<company>
+# Other careers pages are recorded for manual checking. Add your own companies below.
 company_career_pages:
+  # Lahore / Pakistan employers (verified 2026-12-07: robots.txt allows the public API and the
+  # board returned real JSON with Pakistan-located jobs).
+  - name: "Motive"
+    careers_url: "https://boards.greenhouse.io/gomotive"
+    ats_type: "greenhouse"
+  - name: "Careem"
+    careers_url: "https://boards.greenhouse.io/careem"
+    ats_type: "greenhouse"
+  - name: "Educative"
+    careers_url: "https://jobs.lever.co/educative"
+    ats_type: "lever"
+  - name: "Smart Working Solutions"
+    careers_url: "https://jobs.lever.co/smart-working-solutions"
+    ats_type: "lever"
+  # Ashby examples (verified 2026-12-07: each returned real JSON with remote engineering roles).
+  - name: "Supabase"
+    careers_url: "https://jobs.ashbyhq.com/supabase"
+    ats_type: "ashby"
+  - name: "PostHog"
+    careers_url: "https://jobs.ashbyhq.com/posthog"
+    ats_type: "ashby"
+  - name: "n8n"
+    careers_url: "https://jobs.ashbyhq.com/n8n"
+    ats_type: "ashby"
+  # Recruitee example (verified 2026-12-07: returned real JSON with remote engineering offers).
+  - name: "Hostaway"
+    careers_url: "https://hostaway.recruitee.com"
+    ats_type: "recruitee"
   - name: "Systems Ltd"
     careers_url: ""
   # boards.greenhouse.io/arbisoft returned 404 on 2026-12-05 — supply the correct board link.

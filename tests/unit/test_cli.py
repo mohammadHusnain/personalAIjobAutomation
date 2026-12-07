@@ -75,8 +75,10 @@ class TestDiscover:
         assert "--dry-run" in result.stdout
 
     def test_discover_dry_run(self, tmp_project: Path):
+        # --source rozee: a browse-only source, so the test makes NO network requests
+        # (the temp project has no cache; a full discover would hit every live source).
         run_cli("init", cwd=tmp_project)
-        result = run_cli("discover", "--dry-run", cwd=tmp_project)
+        result = run_cli("discover", "--dry-run", "--source", "rozee", cwd=tmp_project)
         assert result.returncode == 0
         assert "DRY RUN" in result.stdout
 

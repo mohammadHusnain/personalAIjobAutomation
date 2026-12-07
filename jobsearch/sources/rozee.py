@@ -32,7 +32,13 @@ class RozeeBrowseOnly(SourceAdapter):
     """Rozee.pk — logs manual search links, never scrapes."""
 
     def __init__(self, *, config: Config | None = None, **kwargs: object):
-        roles = list(config.profile.positioning[:3]) if config is not None else []
+        roles: list[str] = []
+        if config is not None:
+            filters = getattr(config.settings, "filters", None)
+            search_roles = filters.get("search_roles") if isinstance(filters, dict) else None
+            roles = ([r for r in search_roles if isinstance(r, str) and r.strip()]
+                     if isinstance(search_roles, list) and search_roles
+                     else list(config.profile.positioning[:3]))
         self._urls = manual_search_urls(roles or ["Software Engineer"])
 
     @property

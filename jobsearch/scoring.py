@@ -9,12 +9,18 @@ from .config import Config, ScoringWeights
 from .models import FitBand, Job
 
 # Captures "1.5 years", "2+ yrs", "3-5 years", "2 to 4 years", "6 months"; ranges use the upper bound.
+# A "+" ("2+ years", "2 years+") means MORE than the number, so "2+" exceeds a 2-year limit.
 _EXP_PATTERN = re.compile(
-    r"(?<![\d.])(\d+(?:\.\d+)?)\s*\+?\s*"
-    r"(?:(?:-|–|—|to)\s*(\d+(?:\.\d+)?)\s*\+?\s*)?"
-    r"(years?|yrs?|months?)\b",
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*(\+)?\s*"
+    r"(?:(?:-|–|—|to)\s*(\d+(?:\.\d+)?)\s*(\+)?\s*)?"
+    r"(years?|yrs?|months?)\b(\s*\+)?",
     re.IGNORECASE,
 )
+# "at least 2 years", "minimum of 2 years", "more than 2 years" are open-ended like "2+".
+_OPEN_ENDED_BEFORE = re.compile(
+    r"(?:at\s+least|minimum(?:\s+of)?|min\.?|more\s+than|over|in\s+excess\s+of)\s*$", re.IGNORECASE,
+)
+_OPEN_ENDED_EXTRA_MONTHS = 1
 
 # A year count in free-text descriptions only counts as a requirement near one of these words,
 # so "founded 15 years ago" does not block a job.
@@ -63,9 +69,26 @@ def max_experience_months(text: str, require_context: bool = False) -> float | N
             window = text[max(0, m.start() - _EXP_CONTEXT_WINDOW): m.end() + _EXP_CONTEXT_WINDOW]
             if not _EXP_CONTEXT.search(window):
                 continue
-        low, high, unit = m.group(1), m.group(2), m.group(3)
-        found.append(_months(high or low, unit))
+        low, plus_low, high, plus_high, unit, plus_after = m.groups()
+        months = _months(high or low, unit)
+        open_ended = (plus_after or (plus_high if high else plus_low)
+                      or _OPEN_ENDED_BEFORE.search(text[max(0, m.start() - 25): m.start()]))
+        found.append(months + _OPEN_ENDED_EXTRA_MONTHS if open_ended else months)
     return max(found) if found else None
+
+
+def describe_months(months: float) -> str:
+    """Human form of a max_experience_months value: 25 -> '2+ years', 36 -> '3 years'."""
+    if months % 1 == 0 and months % 12 == _OPEN_ENDED_EXTRA_MONTHS:
+        return f"{(months - _OPEN_ENDED_EXTRA_MONTHS) / 12:g}+ years"
+    if months % 12 == 0:
+        return f"{months / 12:g} years"
+    return f"{months:g} months"
+
+
+def job_experience_months(job: Job) -> float | None:
+    """Largest experience requirement (months) in the title, experience field or description."""
+    return _job_experience_months(job)
 
 
 def _job_experience_months(job: Job) -> float | None:
@@ -86,7 +109,7 @@ def check_hard_blockers(job: Job, config: Config) -> list[str]:
     months = _job_experience_months(job)
     if months is not None and months > max_months:
         blockers.append(
-            f"experience >{max_months / 12:g}yr (found {months / 12:g}yr requirement)"
+            f"experience >{max_months / 12:g}yr (found {describe_months(months)} requirement)"
         )
 
     if config.settings.filters.get("remote_requires_pakistan_eligible", True):
@@ -94,6 +117,17 @@ def check_hard_blockers(job: Job, config: Config) -> list[str]:
         m = _REGION_LOCK.search(text)
         if m:
             blockers.append(f"location/authorization excludes Pakistan ('{m.group(0).strip()}')")
+
+    # Strict role/location/seniority rules: a high AI score can never override these.
+    from .eligibility import evaluate, is_strict
+    if is_strict(config):
+        covered = {"experience"} if months is not None else set()
+        if any(b.startswith("location/") for b in blockers):
+            covered.add("location")
+        # Age is enforced when storing and listing (30-day window), not as a scoring blocker.
+        for kind, reason in evaluate(job, config, check_date=False).rejections:
+            if kind not in covered:
+                blockers.append(f"{kind}: {reason}")
 
     return blockers
 

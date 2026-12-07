@@ -86,7 +86,7 @@ class TestJob:
     def test_to_dict_has_all_fields(self):
         j = self._make()
         d = j.to_dict()
-        assert len(d) == 19  # 4 required + 15 optional
+        assert len(d) == 29  # 4 required + 15 optional + 10 refresh fields (schema v2)
 
     def test_from_row(self):
         row = {

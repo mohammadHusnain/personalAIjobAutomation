@@ -36,7 +36,10 @@ def _make_config(
     base: str = "Lahore, Pakistan",
     location_priority: list[str] | None = None,
     bands: dict | None = None,
+    strict: bool = False,
 ) -> MagicMock:
+    # strict=False isolates the experience/region-lock parsers tested here; the strict
+    # role/location layer has its own tests in test_eligibility.py.
     cfg = MagicMock()
     cfg.profile.positioning = positioning or [
         "Software Engineer", "Full-Stack Engineer", "Frontend Engineer",
@@ -49,6 +52,7 @@ def _make_config(
     cfg.settings.filters = {
         "experience_months_max": experience_months_max,
         "location_priority": location_priority or ["Lahore", "Islamabad", "Karachi", "Rawalpindi"],
+        "strict_eligibility": strict,
     }
     cfg.settings.bands = bands or {"high": 80, "review": 65, "low": 50}
     return cfg
@@ -80,10 +84,17 @@ class TestCheckHardBlockers:
         blockers = check_hard_blockers(job, _make_config())
         assert blockers == []
 
-    def test_two_plus_years_not_blocked(self):
+    def test_two_plus_years_blocked(self):
+        """'2+ years' means more than the 2-year maximum (strict 0-2 rule)."""
         job = _make_job(experience_range="2+ years")
         blockers = check_hard_blockers(job, _make_config())
-        assert blockers == []
+        assert len(blockers) == 1 and "2+ years" in blockers[0]
+
+    def test_strict_mode_adds_role_and_location_blockers(self):
+        job = _make_job(title="Account Executive", location="Karachi", experience_range="1 year")
+        blockers = check_hard_blockers(job, _make_config(strict=True))
+        assert any(b.startswith("role:") for b in blockers)
+        assert any(b.startswith("location:") for b in blockers)
 
     def test_unstated_no_block(self):
         job = _make_job(experience_range="", description_summary="Great opportunity")
@@ -118,7 +129,7 @@ class TestCheckHardBlockers:
         job = _make_job(experience_range="5+ years")
         blockers = check_hard_blockers(job, _make_config())
         assert len(blockers) == 1
-        assert "5yr" in blockers[0]
+        assert "5+ years" in blockers[0]
 
 
 class TestExperienceParsingRegressions:
@@ -136,7 +147,7 @@ class TestExperienceParsingRegressions:
         job = _make_job(experience_range="2 to 4 years")
         blockers = check_hard_blockers(job, _make_config())
         assert len(blockers) == 1
-        assert "4yr" in blockers[0]
+        assert "4 years" in blockers[0]
 
     def test_en_dash_range(self):
         job = _make_job(experience_range="1–3 years")

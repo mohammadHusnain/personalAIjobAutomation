@@ -53,6 +53,17 @@ class Job:
     application_url: str = ""
     description_summary: str = ""
     status: str = JobStatus.New.value
+    # Schema v2 (refresh foundation). discovered_at above is the first-discovered time.
+    source_job_id: str = ""
+    canonical_url: str = ""
+    posted_at: str = ""            # UTC ISO; date-only postings = 00:00 local on that date
+    posted_precision: str = ""     # datetime | date | unknown
+    last_verified_at: str = ""     # last time a refresh saw this posting at its source
+    content_hash: str = ""
+    content_changed_at: str = ""
+    experience_months: float | None = None
+    eligibility_reason: str = ""
+    pre_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -60,6 +71,13 @@ class Job:
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> Job:
         return cls(**{k: v for k, v in row.items() if k in cls.__dataclass_fields__})
+
+
+# Fields compared between refreshes; a change updates the job and is logged in job_changes.
+TRACKED_JOB_FIELDS: tuple[str, ...] = (
+    "title", "company", "location", "work_mode", "experience_range", "salary", "key_skills",
+    "posted_at", "posted_precision", "official_job_url", "application_url", "description_summary",
+)
 
 
 @dataclass

@@ -9,11 +9,13 @@ import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from .config import ConfigError, load_config
 from .db import (
     get_company, get_connection, list_companies, list_jobs, list_ranked_jobs,
-    list_unevaluated_jobs, migrate, schema_version, table_exists, count_jobs, upsert_company,
+    list_unevaluated_jobs, migrate, record_source_health, schema_version, table_exists,
+    count_jobs, upsert_company,
 )
 from .application import (
     ApprovalError, approve_pack, build_pack, cover_note_ready, list_review_queue,
@@ -239,30 +241,53 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
+    """discover = one refresh (same lock, rules and run record), or a no-write dry run."""
     cfg = load_config(Path.cwd())
     setup_logging(cfg.logs_dir)
-
     cfg.cache_dir.mkdir(parents=True, exist_ok=True)
-
-    conn = get_connection(cfg.db_path)
-    migrate(conn)
 
     source_filter = getattr(args, "source", None)
     dry_run = getattr(args, "dry_run", False)
-
-    result = asyncio.run(run_discovery(cfg, conn, source_filter=source_filter, dry_run=dry_run))
-    conn.close()
+    trigger = getattr(args, "trigger", None) or "cli"
 
     if dry_run:
+        conn = get_connection(cfg.db_path)
+        migrate(conn)
+        result = asyncio.run(run_discovery(cfg, conn, source_filter=source_filter, dry_run=True))
+        conn.close()
         print("[DRY RUN] No changes written to DB.\n")
+        status = "dry run"
+    else:
+        from .refresh import BUSY, FAILED, run_refresh
+        outcome = run_refresh(cfg, trigger, source_filter=source_filter)
+        if outcome.status == BUSY:
+            print("Another refresh is already running (scheduled task or web app). Try again shortly.")
+            return 0 if trigger == "scheduled" else 1
+        if outcome.result is None:
+            print(f"Refresh failed: {outcome.error}", file=sys.stderr)
+            return 1
+        result = outcome.result
+        status = outcome.status
+        if status == FAILED:
+            print("Refresh FAILED: every source failed. Nothing was changed.\n")
 
-    print("Discovery Results")
+    print(f"Discovery Results ({status})")
     print("=" * 40)
     for src, count in result.source_counts.items():
         print(f"  {src}: {count} listings")
     print(f"\n  Total fetched:    {result.total_fetched}")
-    print(f"  New jobs:         {result.total_new}")
-    print(f"  Duplicates:       {result.total_duplicate}")
+    if result.filtered:
+        parts = ", ".join(f"{kind} {n}" for kind, n in sorted(result.filtered.items()))
+        print(f"  Filtered out:     {result.total_filtered} ({parts}) - not stored")
+    print(f"  New jobs:         {result.total_new}"
+          + (f"  ({result.total_unverified} need a check: Unverified)" if result.total_unverified else ""))
+    print(f"  Already known:    {result.total_duplicate}"
+          + (f"  ({result.total_updated} updated at source, {result.total_unchanged} unchanged)"
+             if not dry_run else ""))
+    if dry_run and result.filtered_details:
+        print("\n  Filtered listings:")
+        for line in result.filtered_details:
+            print(f"    - {line}")
     if result.total_errors:
         print(f"  Errors:           {result.total_errors}")
         for err in result.errors:
@@ -275,12 +300,127 @@ def cmd_discover(args: argparse.Namespace) -> int:
     if result.new_jobs:
         print(f"\nNew jobs (showing up to 10):")
         for job in result.new_jobs[:10]:
-            print(f"  [{job.job_id}] {job.company} — {job.title} ({job.location})")
+            tag = " [Unverified]" if job.status == "Unverified" else ""
+            print(f"  [{job.job_id}] {job.company} — {job.title} ({job.location}){tag}")
 
     logger.info(
         "discover completed: %d fetched, %d new, %d dups, %d errors",
         result.total_fetched, result.total_new, result.total_duplicate, result.total_errors,
     )
+    return 1 if status == "failed" else 0
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    """Install, inspect or remove the Windows Task Scheduler task for the 2-hour refresh."""
+    from . import scheduler_windows as sw
+    from .refresh import interval_hours, next_run_after
+    cfg = load_config(Path.cwd())
+    action = getattr(args, "schedule_action", None) or "status"
+    if sys.platform != "win32" and action != "status":
+        print("Task Scheduler is Windows-only. On other systems run "
+              "'python -m jobsearch refresh --trigger scheduled' from cron.", file=sys.stderr)
+        return 1
+    if action == "install":
+        ok, msg = sw.install(cfg, cfg.root)
+        print(msg)
+        if not ok:
+            print("Could not create the scheduled task (see message above).", file=sys.stderr)
+            return 1
+        print(f"\nScheduled '{sw.TASK_NAME}': every {interval_hours(cfg)} hours from 00:00 "
+              f"{cfg.settings.timezone}, while you are logged in (the web app does not need to be open).")
+        print(f"Next run: {next_run_after(cfg).astimezone(ZoneInfo(cfg.settings.timezone)):%Y-%m-%d %H:%M} "
+              f"{cfg.settings.timezone}. Logs: {cfg.logs_dir}")
+        return 0
+    if action == "remove":
+        ok, msg = sw.remove()
+        print(msg)
+        return 0 if ok else 1
+    info = sw.status() if sys.platform == "win32" else {"installed": "n/a (not Windows)"}
+    for key, value in info.items():
+        print(f"  {key}: {value}")
+    print(f"  Configured: every {interval_hours(cfg)}h from 00:00 {cfg.settings.timezone}")
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    """Add one job from a link (LinkedIn/Indeed/careers page). The link is never fetched."""
+    from .manual import ManualJobError, add_job
+    cfg = load_config(Path.cwd())
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+    entry = {"url": args.url, "title": args.title, "company": args.company,
+             "location": args.location or "", "work_mode": args.work_mode or "",
+             "experience": args.experience or "", "posted": args.posted or "",
+             "description": args.description or ""}
+    try:
+        res = add_job(conn, cfg, entry)
+    except ManualJobError as exc:
+        print(f"Not added: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    if not res.created:
+        print(f"Already tracked: [{res.job.job_id}] {res.job.title} @ {res.job.company}")
+        return 0
+    print(f"Added [{res.job.job_id}] {res.job.title} @ {res.job.company} -> {res.job.status}")
+    if res.reasons:
+        print("  " + "; ".join(res.reasons))
+    return 0
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    """Import a JSON list of jobs (e.g. Indeed results Claude fetched via your connector)."""
+    from .manual import import_jobs
+    cfg = load_config(Path.cwd())
+    path = Path(args.file)
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"Cannot read {path}: {exc}", file=sys.stderr)
+        return 1
+    if isinstance(entries, dict):
+        entries = entries.get("jobs", [])
+    if not isinstance(entries, list):
+        print("Expected a JSON list of jobs (or {\"jobs\": [...]}).", file=sys.stderr)
+        return 1
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+    stats = import_jobs(conn, cfg, entries, source=args.source)
+    conn.close()
+    print(f"Imported: {stats['added']} added ({stats['eligible']} eligible, {stats['unverified']} "
+          f"unverified, {stats['rejected']} ineligible), {stats['existing']} already tracked, "
+          f"{stats['invalid']} invalid")
+    for msg in stats["messages"][:20]:
+        print(f"  - {msg}")
+    return 0 if stats["invalid"] < len(entries) or not entries else 1
+
+
+def cmd_recheck(args: argparse.Namespace) -> int:
+    """Re-apply the strict eligibility rules to stored New/Unverified jobs."""
+    from .discovery import recheck_jobs
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+    conn = get_connection(cfg.db_path)
+    migrate(conn)
+    dry_run = getattr(args, "dry_run", False)
+    result = recheck_jobs(cfg, conn, dry_run=dry_run)
+    conn.close()
+
+    if dry_run:
+        print("[DRY RUN] No changes written to DB.\n")
+    print("Eligibility re-check (New and Unverified jobs only; later stages untouched)")
+    print("=" * 40)
+    print(f"  Checked:          {result.checked}")
+    print(f"  Unchanged:        {result.unchanged}")
+    print(f"  -> New:           {result.to_new}")
+    print(f"  -> Unverified:    {result.to_unverified}")
+    print(f"  -> Ineligible:    {result.to_ineligible}")
+    if result.changes and (dry_run or getattr(args, "verbose", False)):
+        print("\nChanges:")
+        for line in result.changes:
+            print(f"  - {line}")
+    logger.info("recheck: %d checked, %d new, %d unverified, %d ineligible",
+                result.checked, result.to_new, result.to_unverified, result.to_ineligible)
     return 0
 
 
@@ -572,12 +712,7 @@ def cmd_sources(args: argparse.Namespace) -> int:
             return 1
         now = datetime.now(timezone.utc).isoformat()
         for r in results:
-            conn.execute("INSERT OR IGNORE INTO sources (source) VALUES (?)", (r.name,))
-            conn.execute(
-                "UPDATE sources SET health = ?, last_tested = ? WHERE source = ?",
-                (r.health, now, r.name),
-            )
-        conn.commit()
+            record_source_health(conn, r.name, r.health, now)
         conn.close()
         print(f"{'Source':<12}  {'Health':<15}  {'Jobs':>5}  Detail")
         print("-" * 90)
@@ -597,6 +732,46 @@ def cmd_sources(args: argparse.Namespace) -> int:
         print(f"{s.name:<12}  {'yes' if s.enabled else 'no':<7}  {s.access_method:<12}  "
               f"{h or 'unknown':<15}  {(tested or 'never')[:19]}")
     print("\nRun 'python -m jobsearch sources test' to check each source live.")
+    return 0
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    cfg = load_config(Path.cwd())
+    setup_logging(cfg.logs_dir)
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+
+    for d in [cfg.db_path.parent, cfg.cache_dir, cfg.exports_dir, cfg.reports_dir,
+              cfg.packs_dir, cfg.logs_dir]:
+        d.mkdir(parents=True, exist_ok=True)
+    conn = _open_db(cfg)
+    if conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] == 0:
+        _populate_sources(conn, cfg)
+    conn.close()
+
+    try:
+        from .web.app import STATIC_DIR, create_app
+        from .web.launch import open_local_ui
+    except ImportError as e:
+        print(f"The web UI needs Flask: python -m pip install -r requirements.txt ({e})",
+              file=sys.stderr)
+        return 1
+
+    if not (STATIC_DIR / "index.html").exists():
+        print("Note: the frontend is not built yet. Run: cd frontend && npm install && npm run build")
+
+    app = create_app(cfg)
+    url = f"http://127.0.0.1:{args.port}"
+    print(f"Job Search UI running at {url}")
+    print("Keep this window open while you use it. Press Ctrl+C to stop.")
+    if not args.no_browser:
+        import threading
+        threading.Timer(1.2, open_local_ui, args=(url,)).start()
+    try:
+        app.run(host="127.0.0.1", port=args.port, threaded=True, use_reloader=False)
+    except OSError as e:
+        print(f"Could not start on port {args.port}: {e}. Try: python -m jobsearch ui --port "
+              f"{args.port + 1}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -746,6 +921,37 @@ def build_parser() -> argparse.ArgumentParser:
     discover_p.add_argument("--source", default=None, help="Run only this source adapter")
     discover_p.add_argument("--dry-run", action="store_true", help="Fetch but don't write to DB")
 
+    refresh_p = sub.add_parser(
+        "refresh", help="Fetch, filter and update jobs once (what the 2-hour schedule runs)")
+    refresh_p.add_argument("--trigger", choices=["scheduled", "manual", "cli"], default="cli",
+                           help="Recorded with the run (the scheduled task passes 'scheduled')")
+    refresh_p.add_argument("--source", default=None, help="Run only this source adapter")
+
+    schedule_p = sub.add_parser("schedule", help="Windows Task Scheduler: automatic refresh every 2 hours")
+    schedule_sub = schedule_p.add_subparsers(dest="schedule_action")
+    schedule_sub.add_parser("install", help="Create/replace the scheduled task")
+    schedule_sub.add_parser("status", help="Show the task's last and next run")
+    schedule_sub.add_parser("remove", help="Delete the scheduled task")
+
+    add_p = sub.add_parser("add", help="Add a job from a link (LinkedIn, Indeed, careers page); never fetched")
+    add_p.add_argument("--url", required=True)
+    add_p.add_argument("--title", required=True)
+    add_p.add_argument("--company", required=True)
+    add_p.add_argument("--location", default="")
+    add_p.add_argument("--work-mode", dest="work_mode", default="", choices=["", "onsite", "hybrid", "remote"])
+    add_p.add_argument("--experience", default="", help='e.g. "1-2 years"')
+    add_p.add_argument("--posted", default="", help="Posting date, e.g. 2026-12-07")
+    add_p.add_argument("--description", default="")
+
+    import_p = sub.add_parser("import", help="Import a JSON list of jobs (e.g. Indeed results from Claude)")
+    import_p.add_argument("--file", required=True)
+    import_p.add_argument("--source", default=None, help="Source name for all entries (e.g. indeed)")
+
+    recheck_p = sub.add_parser(
+        "recheck", help="Re-apply role/location/experience rules to stored New & Unverified jobs")
+    recheck_p.add_argument("--dry-run", action="store_true", help="Show changes without writing")
+    recheck_p.add_argument("--verbose", action="store_true", help="List every status change")
+
     export_p = sub.add_parser("export", help="Export discovered jobs to CSV/XLSX")
     export_p.add_argument("--format", choices=["csv", "xlsx", "both"], default="both",
                           help="Output format (default: both)")
@@ -814,6 +1020,10 @@ def build_parser() -> argparse.ArgumentParser:
     track_follow_ups_p = track_sub.add_parser("follow-ups", help="List jobs pending follow-up")
     track_follow_ups_p.add_argument("--limit", type=int, default=20, help="Max jobs to show")
 
+    ui_p = sub.add_parser("ui", help="Open the web interface in your browser")
+    ui_p.add_argument("--port", type=int, default=8765, help="Local port (default: 8765)")
+    ui_p.add_argument("--no-browser", action="store_true", help="Don't open a browser tab")
+
     sources_p = sub.add_parser("sources", help="List sources or test their reachability")
     sources_sub = sources_p.add_subparsers(dest="sources_action")
     sources_test_p = sources_sub.add_parser("test", help="Fetch each enabled source once (no DB writes)")
@@ -835,11 +1045,17 @@ COMMANDS = {
     "init": cmd_init,
     "doctor": cmd_doctor,
     "discover": cmd_discover,
+    "refresh": cmd_discover,
+    "schedule": cmd_schedule,
+    "add": cmd_add,
+    "import": cmd_import,
+    "recheck": cmd_recheck,
     "export": cmd_export,
     "rank": cmd_rank,
     "prepare": cmd_prepare,
     "record": cmd_record,
     "sources": cmd_sources,
+    "ui": cmd_ui,
 }
 
 

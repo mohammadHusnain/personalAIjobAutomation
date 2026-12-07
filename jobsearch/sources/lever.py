@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"jobs\.lever\.co/([a-zA-Z0-9_-]+)")
 _API_URL = "https://api.lever.co/v0/postings/{slug}?mode=json"
+# Lever's workplaceType (not categories.commitment, which is "Full-time" etc.).
+_LEVER_WORKPLACE = {"remote": "remote", "hybrid": "hybrid", "on-site": "onsite", "onsite": "onsite"}
 
 
 def _extract_slugs(config: Config) -> list[tuple[str, str]]:
@@ -67,7 +69,7 @@ class LeverAdapter(SourceAdapter):
             url = _API_URL.format(slug=slug)
             try:
                 body = await self._http.get(
-                    url, "lever", cache_category="company_pages"
+                    url, "lever", cache_category="boards"
                 )
                 postings = json.loads(body)
                 if not isinstance(postings, list):
@@ -83,11 +85,15 @@ class LeverAdapter(SourceAdapter):
                         title_raw=posting.get("text", ""),
                         location_raw=cats.get("location", ""),
                         url=posting.get("hostedUrl", ""),
-                        posted_date_raw=iso_date,
+                        # Full epoch-ms timestamp (normalized later); fall back to the date.
+                        posted_date_raw=str(int(created_at)) if isinstance(created_at, (int, float))
+                        and created_at > 0 else iso_date,
                         description_raw=description,
-                        work_mode_raw=cats.get("commitment", ""),
+                        work_mode_raw=_LEVER_WORKPLACE.get(
+                            str(posting.get("workplaceType") or "").lower(), ""),
                         extra={
                             "lever_id": posting.get("id", ""),
+                            "source_job_id": str(posting.get("id") or ""),
                             "apply_url": posting.get("applyUrl", ""),
                         },
                     )

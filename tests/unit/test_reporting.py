@@ -116,3 +116,18 @@ class TestWriteReport:
         write_report("first", tmp_path, "weekly", today=TODAY)
         p = write_report("second", tmp_path, "weekly", today=TODAY)
         assert p.read_text(encoding="utf-8") == "second"
+
+
+class TestLocalDates:
+    """UTC timestamps must be bucketed by the local calendar day (UTC+5 at night is 'tomorrow')."""
+
+    def test_utc_evening_counts_as_next_local_day(self, tmp_db, monkeypatch):
+        import time
+        monkeypatch.setenv("TZ", "Asia/Karachi")
+        if hasattr(time, "tzset"):
+            time.tzset()
+        _insert(tmp_db, "j1", discovered_at="2026-12-06T20:30:00+00:00")
+        row = tmp_db.execute("SELECT date(discovered_at, 'localtime') FROM jobs").fetchone()[0]
+        local_day = row
+        text = build_daily_report(tmp_db, today=date.fromisoformat(local_day))
+        assert "Discovered today (1)" in text

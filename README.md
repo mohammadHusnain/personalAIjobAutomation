@@ -3,6 +3,59 @@
 ## System Overview
 A personal AI-powered job search and application management system designed to streamline the entire job-hunting process through intelligent discovery, automated analysis, application preparation, and progress tracking. The system will identify relevant job opportunities across supported platforms, evaluate each position against the user's professional profile, prioritize the strongest matches, and assist with preparing high-quality, personalized applications.
 
+## Run it
+
+```
+python -m pip install -r requirements.txt
+python -m jobsearch ui
+```
+
+Your browser opens at http://127.0.0.1:8765 with the dashboard. Keep the terminal window open while you use it; press Ctrl+C there to stop. Use `--port 8766` if the port is busy, or `--no-browser` to open the link yourself.
+
+From the web app you can run discovery, score jobs with Claude (export → paste into a Claude chat → import the reply), review each job's details and links, prepare and approve an application, open the company's application page, and record what you submitted. The app runs only on your computer and never submits or sends anything on your behalf.
+
+**Changing the UI** (needs Node.js): `cd frontend && npm install && npm run dev` for live reload at http://localhost:5173 (keep `python -m jobsearch ui` running for the API), then `npm run build` to update the built app in `jobsearch/web/static/`.
+
+Every feature is also available from the terminal: `python -m jobsearch --help`.
+
+### Automatic refresh every 2 hours (Windows)
+
+```
+python -m jobsearch schedule install    # once: creates the "JobSearch Refresh" task
+python -m jobsearch schedule status     # last/next run and last result
+python -m jobsearch schedule remove     # stop automatic refreshes
+```
+
+The task runs `python -m jobsearch refresh --trigger scheduled` at 00:00, 02:00, … 22:00 in
+`refresh.timezone` (`config/settings.yaml`, default Asia/Karachi). It runs while you are logged in,
+**even if the web app is closed**, but not while the PC is off or asleep; a run missed during sleep
+starts as soon as the PC wakes. Only one refresh can run at a time (scheduled, manual or CLI), and a
+refresh that crashed is detected and cleared automatically after 30 minutes. If Anaconda/Python moves,
+run `schedule install` again. Logs: `data/logs/`.
+
+Refresh by hand at any time: the **Refresh jobs** button in the web app, or `python -m jobsearch refresh`.
+
+### Posting date, filters and sources
+
+- Jobs page shows postings from the **last 24 hours** by default; switch to 7, 14, 21 or 30 days.
+  Nothing older than 30 days is stored or shown. Jobs whose source gives only a date count from
+  00:00 that day (tagged "date only"); jobs with no posting date go to **Needs check**.
+- Only frontend, backend, full-stack and product engineering roles requiring 0–2 years, onsite or
+  hybrid in Lahore, or remote and open to Pakistan (`jobsearch/eligibility.py`).
+- **LinkedIn / Indeed** can't be read automatically. Use **Add job from link** on the Jobs page (or
+  `python -m jobsearch add --url … --title … --company …`); the link is saved, never fetched.
+  Ask Claude to search Indeed with your connector and import the results with
+  `python -m jobsearch import --file indeed.json --source indeed`.
+- Company boards (Greenhouse, Lever, Workable, Ashby, Recruitee) are listed in `config/sources.yaml`.
+- Filters on the Jobs page combine: posting date, location, role (frontend / backend / full-stack /
+  product), experience (0–1, 1–2, 0–2 years; entry-level jobs that state no years appear in all
+  three), source, visited, status, fit band and search. Jobs asking for more than 2 years and
+  ineligible jobs are never listed, whatever the filters.
+- **View job** opens the original posting in a new tab and marks the job **Visited** (saved in the
+  local database with first/last visit time and count; it survives restarts and refreshes).
+  Visited only means you opened the posting: it never changes the job's status or application.
+  "Just found" marks jobs first found in the last 24 hours.
+
 ## Core Capabilities
 
 **1. Intelligent Job Discovery**  

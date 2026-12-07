@@ -104,9 +104,20 @@ class TestLeverAdapter:
         assert first.title_raw == "Full Stack Developer"
         assert first.location_raw == "Lahore, Pakistan"
         assert first.url == "https://jobs.lever.co/10pearls/abc-123"
-        assert first.work_mode_raw == "Full-time"
+        # The fixture has no workplaceType; "Full-time" (commitment) is not a work mode.
+        assert first.work_mode_raw == ""
         assert first.extra["lever_id"] == "abc-123"
         assert first.extra["apply_url"] == "https://jobs.lever.co/10pearls/abc-123/apply"
+
+    @pytest.mark.parametrize("value,expected", [("remote", "remote"), ("hybrid", "hybrid"),
+                                                ("onsite", "onsite"), ("unspecified", "")])
+    def test_workplace_type_is_work_mode(self, value, expected):
+        """Lever's workplaceType (values seen live on 2026-12-07: onsite/hybrid/remote)."""
+        data = json.loads((FIXTURES / "lever_response.json").read_text(encoding="utf-8"))
+        data[0]["workplaceType"] = value
+        cfg = _make_config([{"name": "10Pearls", "careers_url": "https://jobs.lever.co/10pearls"}])
+        listings = asyncio.run(LeverAdapter(http_client=_make_http(json.dumps(data)), config=cfg).fetch())
+        assert listings[0].work_mode_raw == expected
 
     def test_created_at_conversion(self):
         body = (FIXTURES / "lever_response.json").read_text(encoding="utf-8")
