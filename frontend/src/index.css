@@ -1,10 +1,124 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
 
-@theme {
-  --font-sans: "Inter", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+/* Dark mode follows a class on <html> (set before first paint from the saved choice or the OS). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ------------------------------------------------------------------ design tokens
+   Semantic colors only: pages use bg-surface / text-fg-muted / border-border, never raw palette
+   classes, so both themes stay consistent. Status colors carry meaning, not decoration. */
+:root {
+  color-scheme: light;
+  --bg: #f7f7f8;
+  --surface: #ffffff;
+  --elevated: #ffffff;
+  --subtle: #f2f2f4;
+  --hover: #ececef;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --fg: #18181b;
+  --fg-muted: #52525b;
+  --fg-subtle: #6b6b74;
+  --primary: #4f46e5;
+  --primary-hover: #4338ca;
+  --primary-fg: #ffffff;
+  --accent: #4338ca;
+  --accent-soft: #eef0ff;
+  --success: #047857;
+  --success-soft: #ecfdf5;
+  --warning: #b45309;
+  --warning-soft: #fffbeb;
+  --danger: #be123c;
+  --danger-soft: #fff1f2;
+  --info: #0369a1;
+  --info-soft: #f0f9ff;
+  --saved: #b45309;
+  --visited: #6b6b74;
+  --ring: #6366f1;
+  --overlay: rgb(24 24 27 / 0.45);
+  --shadow-card: 0 1px 2px rgb(24 24 27 / 0.04);
+  --shadow-raised: 0 6px 16px -6px rgb(24 24 27 / 0.12), 0 1px 3px rgb(24 24 27 / 0.06);
+  --shadow-overlay: 0 24px 48px -12px rgb(24 24 27 / 0.25);
 }
 
+.dark {
+  color-scheme: dark;
+  --bg: #0b0b0d;
+  --surface: #131316;
+  --elevated: #1a1a1e;
+  --subtle: #1c1c21;
+  --hover: #24242a;
+  --border: #26262c;
+  --border-strong: #36363d;
+  --fg: #f4f4f5;
+  --fg-muted: #b4b4bc;
+  --fg-subtle: #8e8e98;
+  --primary: #5048e5;
+  --primary-hover: #6159f0;
+  --primary-fg: #ffffff;
+  --accent: #a5b4fc;
+  --accent-soft: rgb(99 102 241 / 0.16);
+  --success: #34d399;
+  --success-soft: rgb(16 185 129 / 0.13);
+  --warning: #fbbf24;
+  --warning-soft: rgb(245 158 11 / 0.13);
+  --danger: #fb7185;
+  --danger-soft: rgb(244 63 94 / 0.13);
+  --info: #38bdf8;
+  --info-soft: rgb(14 165 233 / 0.13);
+  --saved: #fbbf24;
+  --visited: #8e8e98;
+  --ring: #818cf8;
+  --overlay: rgb(0 0 0 / 0.6);
+  --shadow-card: 0 0 0 transparent;
+  --shadow-raised: 0 8px 24px -8px rgb(0 0 0 / 0.6);
+  --shadow-overlay: 0 24px 64px -12px rgb(0 0 0 / 0.7);
+}
+
+@theme inline {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "Inter", ui-sans-serif, system-ui, sans-serif;
+
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-elevated: var(--elevated);
+  --color-subtle: var(--subtle);
+  --color-hover: var(--hover);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-fg: var(--primary-fg);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-saved: var(--saved);
+  --color-visited: var(--visited);
+  --color-ring: var(--ring);
+  --color-overlay: var(--overlay);
+
+  --radius-control: 6px;
+  --radius-card: 10px;
+  --radius-dialog: 14px;
+
+  --shadow-card: var(--shadow-card);
+  --shadow-raised: var(--shadow-raised);
+  --shadow-overlay: var(--shadow-overlay);
+
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ------------------------------------------------------------------ base */
 html,
 body,
 #root {
@@ -12,9 +126,48 @@ body,
 }
 
 body {
-  @apply bg-slate-50 text-slate-800 antialiased;
+  @apply bg-bg text-fg antialiased;
+  font-feature-settings: "cv11", "ss01";
+}
+
+::selection {
+  background: var(--accent-soft);
 }
 
 .focus-ring {
-  @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2;
+  @apply outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-bg;
+}
+
+@keyframes menu-in {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* Skeleton shimmer: one gradient sweep, paused for reduced motion. */
+@keyframes shimmer {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+.skeleton {
+  background: linear-gradient(90deg, var(--subtle) 25%, var(--hover) 50%, var(--subtle) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none; }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* Thin, theme-aware scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }

@@ -62,5 +62,35 @@ export const ROLE_FAMILY_LABELS: Record<string, string> = {
   frontend: "Frontend",
   backend: "Backend",
   fullstack: "Full-stack",
-  product: "Product eng.",
+  product: "Product engineering",
+};
+
+export function relativeTime(iso: string): string {
+  if (!iso) return "—";
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return "—";
+  const mins = Math.round((Date.now() - t) / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.round(mins / 60);
+  return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} days ago`;
+}
+
+export function formatClock(iso: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+
+export function formatDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined) return "—";
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.floor(seconds / 60);
+  return `${m}m ${seconds % 60}s`;
+}
+
+export const STATUS_HINT: Record<string, string> = {
+  New: "Found, not acted on",
+  Shortlisted: "In the application workflow",
+  Unverified: "Needs a manual check",
 };

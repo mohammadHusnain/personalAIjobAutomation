@@ -1,7 +1,8 @@
 import clsx from "clsx";
-import { CheckCircle2, AlertTriangle, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
+import { AnimatePresence, m as motion } from "motion/react";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, errorMessage } from "./api";
+import { api, errorMessage, isAbort } from "./api";
 import type { TaskMap, TaskState } from "./types";
 
 type ToastKind = "success" | "error" | "info";
@@ -42,6 +43,8 @@ function describeDone(task: TaskState): string {
   return `${task.name} finished`;
 }
 
+const TOAST_ICON = { success: CheckCircle2, error: AlertTriangle, info: Info };
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [tasks, setTasks] = useState<TaskMap>({});
@@ -49,13 +52,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const nextId = useRef(1);
   const previous = useRef<TaskMap>({});
 
+  const dismiss = useCallback((id: number) => setToasts((t) => t.filter((x) => x.id !== id)), []);
+
   const notify = useCallback((text: string, kind: ToastKind = "success") => {
     const id = nextId.current++;
-    setToasts((t) => [...t, { id, kind, text }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 8000 : 5000);
-  }, []);
+    setToasts((t) => [...t.slice(-3), { id, kind, text }]);
+    setTimeout(() => dismiss(id), kind === "error" ? 8000 : 5000);
+  }, [dismiss]);
 
-  const bumpData = useCallback(() => setDataVersion((v) => v + 1), []);
+  const bumpData = useCallback(() => {
+    clearApiCache();
+    setDataVersion((v) => v + 1);
+  }, []);
 
   const runningTask = Object.values(tasks).find((t) => t.status === "running")?.name ?? null;
 
@@ -68,6 +76,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const res = task.result ?? {};
           if (task.status === "done") notify(describeDone(task), res.status === "failed" ? "error" : "success");
           else notify(`${name} failed: ${task.error}`, "error");
+          clearApiCache();
           setDataVersion((v) => v + 1);
         }
       }
@@ -101,62 +110,123 @@ export function AppProvider({ children }: { children: ReactNode }) {
   return (
     <AppContext.Provider value={{ notify, tasks, runningTask, startTask, dataVersion, bumpData }}>
       {children}
-      <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-full max-w-sm flex-col gap-2">
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            role="status"
-            className={clsx(
-              "pointer-events-auto flex items-start gap-3 rounded-lg px-4 py-3 text-sm shadow-lg ring-1",
-              t.kind === "error" ? "bg-rose-50 text-rose-800 ring-rose-200" : "bg-white text-slate-800 ring-slate-200",
-            )}
-          >
-            {t.kind === "error" ? (
-              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-rose-500" />
-            ) : (
-              <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-emerald-500" />
-            )}
-            <span className="flex-1">{t.text}</span>
-            <button
-              aria-label="Dismiss"
-              className="text-slate-400 hover:text-slate-600"
-              onClick={() => setToasts((all) => all.filter((x) => x.id !== t.id))}
-            >
-              <X className="size-4" />
-            </button>
-          </div>
-        ))}
+      <div
+        aria-live="polite"
+        aria-relevant="additions"
+        className="pointer-events-none fixed inset-x-4 bottom-4 z-[70] flex flex-col items-end gap-2 sm:left-auto sm:right-5 sm:w-full sm:max-w-sm"
+      >
+        <AnimatePresence initial={false}>
+          {toasts.map((t) => {
+            const Icon = TOAST_ICON[t.kind];
+            return (
+              <motion.div
+                key={t.id}
+                layout
+                role={t.kind === "error" ? "alert" : "status"}
+                initial={{ opacity: 0, y: 12, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, x: 24, transition: { duration: 0.15 } }}
+                transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                className="pointer-events-auto flex w-full items-start gap-3 rounded-card border border-border bg-elevated px-4 py-3 text-sm text-fg shadow-raised"
+              >
+                <Icon
+                  aria-hidden
+                  className={clsx("mt-0.5 size-4 shrink-0", t.kind === "error" ? "text-danger" : t.kind === "info" ? "text-info" : "text-success")}
+                />
+                <span className="flex-1">{t.text}</span>
+                <button
+                  aria-label="Dismiss notification"
+                  className="focus-ring rounded text-fg-subtle transition-colors hover:text-fg"
+                  onClick={() => dismiss(t.id)}
+                >
+                  <X className="size-4" />
+                </button>
+              </motion.div>
+            );
+          })}
+        </AnimatePresence>
       </div>
     </AppContext.Provider>
   );
 }
 
+// ---------------------------------------------------------------------------------- data fetching
+// One small cache per path (stale-while-revalidate) and shared in-flight requests, so two
+// components asking for the same path make one request, and returning to a page shows its last
+// data instantly while it refreshes. bumpData() clears the cache after any change.
+
+const cache = new Map<string, unknown>();
+const inflight = new Map<string, { promise: Promise<unknown>; controller: AbortController; users: number }>();
+
+export function clearApiCache() {
+  cache.clear();
+}
+
+function fetchShared<T>(path: string): { promise: Promise<T>; release: () => void } {
+  let entry = inflight.get(path);
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = api.get<T>(path, controller.signal).then((d) => {
+      cache.set(path, d);
+      return d;
+    });
+    const created = { promise: promise as Promise<unknown>, controller, users: 0 };
+    promise.finally(() => {
+      if (inflight.get(path) === created) inflight.delete(path);
+    }).catch(() => undefined);
+    inflight.set(path, created);
+    entry = created;
+  }
+  entry.users += 1;
+  const current = entry;
+  let released = false;
+  return {
+    promise: current.promise as Promise<T>,
+    release: () => {
+      if (released) return;
+      released = true;
+      current.users -= 1;
+      if (current.users <= 0 && inflight.get(path) === current) {
+        current.controller.abort();      // nobody wants this response any more
+        inflight.delete(path);
+      }
+    },
+  };
+}
+
 export function useApi<T>(path: string | null) {
   const { dataVersion } = useApp();
-  const [data, setData] = useState<T | null>(null);
+  const [data, setData] = useState<T | null>(() => (path && cache.has(path) ? (cache.get(path) as T) : null));
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     if (!path) return;
+    if (cache.has(path)) setData(cache.get(path) as T);   // show last known data at once
     let cancelled = false;
     setLoading(true);
-    api
-      .get<T>(path)
+    const { promise, release } = fetchShared<T>(path);
+    promise
       .then((d) => {
         if (!cancelled) {
           setData(d);
           setError(null);
         }
       })
-      .catch((err) => !cancelled && setError(errorMessage(err)))
+      .catch((err) => {
+        if (!cancelled && !isAbort(err)) setError(errorMessage(err));
+      })
       .finally(() => !cancelled && setLoading(false));
     return () => {
       cancelled = true;
+      release();
     };
   }, [path, dataVersion, reloadKey]);
 
-  const reload = useCallback(() => setReloadKey((k) => k + 1), []);
+  const reload = useCallback(() => {
+    if (path) cache.delete(path);
+    setReloadKey((k) => k + 1);
+  }, [path]);
   return { data, setData, error, loading, reload };
 }

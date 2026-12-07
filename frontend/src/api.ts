@@ -9,16 +9,24 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
+export function isAbort(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
+async function request<T>(
+  method: string, path: string, body?: unknown, opts: { keepalive?: boolean; signal?: AbortSignal } = {},
+): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
       method,
       headers: { "Content-Type": "application/json", "X-Jobsearch": "1" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      keepalive,
+      keepalive: opts.keepalive ?? false,
+      signal: opts.signal,
     });
-  } catch {
+  } catch (err) {
+    if (isAbort(err)) throw err;
     throw new ApiError("Can't reach the local server. Is `python -m jobsearch ui` still running?", 0);
   }
   const data = await res.json().catch(() => ({}));
@@ -29,11 +37,12 @@ async function request<T>(method: string, path: string, body?: unknown, keepaliv
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>("GET", path),
+  get: <T>(path: string, signal?: AbortSignal) => request<T>("GET", path, undefined, { signal }),
   post: <T>(path: string, body: unknown = {}) => request<T>("POST", path, body),
-  /** POST that the browser finishes even if the page is closed (used when opening a posting). */
-  postKeepalive: <T>(path: string, body: unknown = {}) => request<T>("POST", path, body, true),
   put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
+  del: <T>(path: string) => request<T>("DELETE", path),
+  /** POST that the browser finishes even if the page is closed (used when opening a posting). */
+  postKeepalive: <T>(path: string, body: unknown = {}) => request<T>("POST", path, body, { keepalive: true }),
 };
 
 export function errorMessage(err: unknown): string {
