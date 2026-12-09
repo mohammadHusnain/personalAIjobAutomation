@@ -287,3 +287,13 @@ def test_files_outside_static_are_never_served(client, built_static):
     assert b"nope" not in r.data
     r = client.get("/assets/%2e%2e/%2e%2e/secret.txt")
     assert b"nope" not in r.data
+
+
+def test_text_search_uses_the_covering_index(dataset):
+    """Search must filter status / experience in idx_jobs_listing before reading rows."""
+    from jobsearch.db import _LISTING_JOINS, _listing_where
+    conn, _ = dataset
+    where, params = _listing_where(include_inactive=False, posted_since=SINCE30, max_experience_months=24,
+                                   exclude_statuses=("Ineligible",), query="react")
+    plan = " ".join(r[-1] for r in conn.execute(f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM jobs j{_LISTING_JOINS}{where}", params))
+    assert "idx_jobs_listing" in plan and "idx_jobs_posted_at" not in plan

@@ -60,7 +60,7 @@ refresh:
   timezone: Asia/Karachi     # used for the schedule and for date-only postings (00:00 that day)
   max_age_days: 30           # postings older than this are never stored or shown as eligible
   default_window_days: 1     # Jobs page default: last 24 hours
-  lease_minutes: 30          # a refresh with no heartbeat for this long is treated as crashed
+  lease_minutes: 3           # no heartbeat (sent every 30 s) for this long: the refresh died
 
 storage:
   db_path: "data/jobsearch.db"

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -193,7 +194,8 @@ class TestRefreshRuns:
         migrate(conn)
         assert acquire_refresh_run(conn, "scheduled", NOW) is not None   # e.g. the scheduled task
         conn.close()
-        out = refresh(cfg, [adapter("ashby", [raw()])], now=NOW + timedelta(minutes=5))
+        # Within the 3-minute lease a run counts as alive (a live run beats every 30 s).
+        out = refresh(cfg, [adapter("ashby", [raw()])], now=NOW + timedelta(minutes=2))
         assert out.status == BUSY
 
     def test_crashed_run_is_marked_interrupted_and_next_run_proceeds(self, cfg):
@@ -265,3 +267,75 @@ class TestSchedule:
         refresh(cfg, [adapter("ashby", [raw()])])
         assert refresh_status(cfg, NOW + timedelta(hours=1))["stale"] is False
         assert refresh_status(cfg, NOW + timedelta(hours=3))["stale"] is True
+
+
+
+# ----------------------------------------------------------------------------- lease & heartbeat
+
+class TestLeaseAndHeartbeat:
+    """A refresh whose process died (app closed mid-refresh) must not block refreshing for long."""
+
+    def _start(self, cfg, at, started=None):
+        conn = get_connection(cfg.db_path)
+        migrate(conn)
+        run_id = acquire_refresh_run(conn, "manual", started or at)
+        conn.execute("UPDATE refresh_runs SET heartbeat_at = ? WHERE id = ?", (at.isoformat(), run_id))
+        conn.commit()
+        conn.close()
+        return run_id
+
+    def test_dead_run_frees_the_lock_after_the_lease(self, cfg):
+        self._start(cfg, NOW)
+        assert refresh(cfg, [adapter("ashby", [raw()])], now=NOW + timedelta(minutes=2)).status == BUSY
+        assert refresh_status(cfg, now=NOW + timedelta(minutes=2))["running"] is not None
+        assert refresh_status(cfg, now=NOW + timedelta(minutes=4))["running"] is None
+        assert refresh(cfg, [adapter("ashby", [raw()])], now=NOW + timedelta(minutes=4)).status == SUCCESS
+        conn = get_connection(cfg.db_path)
+        runs = list_refresh_runs(conn)
+        conn.close()
+        assert [r["status"] for r in runs] == [SUCCESS, "interrupted"]
+        assert "no heartbeat" in runs[1]["error"]
+
+    def test_run_still_beating_after_max_runtime_is_treated_as_stuck(self, cfg):
+        self._start(cfg, NOW + timedelta(minutes=40), started=NOW)     # fresh heartbeat, 40 min old
+        later = NOW + timedelta(minutes=40, seconds=10)
+        assert refresh_status(cfg, now=later)["running"] is None
+        assert refresh(cfg, [adapter("ashby", [raw()])], now=later).status == SUCCESS
+        conn = get_connection(cfg.db_path)
+        runs = list_refresh_runs(conn)
+        conn.close()
+        assert "longer than the maximum" in runs[1]["error"]
+
+    def test_heartbeat_thread_keeps_a_slow_run_alive(self, cfg, monkeypatch):
+        import jobsearch.refresh as refresh_mod
+        monkeypatch.setattr(refresh_mod, "HEARTBEAT_SECONDS", 0.05)
+        clock = {"t": NOW}
+
+        def now_fn():
+            clock["t"] += timedelta(seconds=1)
+            return clock["t"]
+
+        seen: list[str] = []
+
+        async def slow_discovery(config, conn, **kw):
+            # Simulates one slow source: nothing calls on_source_done for a while.
+            for _ in range(6):
+                await asyncio.sleep(0.05)
+                c = get_connection(config.db_path)
+                seen.append(c.execute("SELECT heartbeat_at FROM refresh_runs WHERE status = 'running'").fetchone()[0])
+                c.close()
+            from jobsearch.discovery import DiscoveryResult
+            return DiscoveryResult()
+
+        out = run_refresh(cfg, "manual", now_fn=now_fn, discovery=slow_discovery)
+        assert out.status == SUCCESS
+        assert len(set(seen)) >= 3          # the heartbeat moved while the source was still working
+
+    def test_heartbeat_stops_with_the_run(self, cfg, monkeypatch):
+        import jobsearch.refresh as refresh_mod
+        monkeypatch.setattr(refresh_mod, "HEARTBEAT_SECONDS", 0.02)
+        before = {t.name for t in threading.enumerate()}
+        refresh(cfg, [adapter("ashby", [raw()])])
+        time.sleep(0.1)
+        leftover = {t.name for t in threading.enumerate()} - before
+        assert not any(name.startswith("refresh-heartbeat") for name in leftover)

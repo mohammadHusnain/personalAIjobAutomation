@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable
@@ -26,6 +27,47 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 TRIGGERS = ("scheduled", "manual", "cli")
+HEARTBEAT_SECONDS = 30        # a running refresh proves it is alive this often
+DEFAULT_LEASE_MINUTES = 3     # no heartbeat for this long: the run died (app closed, crash)
+MAX_RUN_MINUTES = 30          # no refresh may hold the lock longer than this
+
+
+def lease_minutes(config: Config) -> int:
+    refresh = config.settings.refresh if isinstance(config.settings.refresh, dict) else {}
+    try:
+        return max(1, int(refresh.get("lease_minutes", DEFAULT_LEASE_MINUTES)))
+    except (TypeError, ValueError):
+        return DEFAULT_LEASE_MINUTES
+
+
+class _Heartbeat:
+    """Keeps a run's heartbeat fresh from a background thread, so a slow source (minutes of
+    polite, rate-limited fetching) never looks like a dead process. Own connection; stops with
+    the run."""
+
+    def __init__(self, config: Config, run_id: int, now_fn: Callable[[], datetime]):
+        self._config, self._run_id, self._now_fn = config, run_id, now_fn
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name=f"refresh-heartbeat-{run_id}", daemon=True)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(HEARTBEAT_SECONDS):
+            try:
+                conn = get_connection(self._config.db_path)
+                try:
+                    heartbeat_refresh_run(conn, self._run_id, self._now_fn())
+                finally:
+                    conn.close()
+            except Exception:  # a missed beat is harmless; the next one retries
+                logger.debug("refresh heartbeat failed", exc_info=True)
+
+    def __enter__(self) -> "_Heartbeat":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
 BUSY, SUCCESS, PARTIAL, FAILED = "busy", "success", "partial", "failed"
 
 
@@ -75,12 +117,12 @@ def run_refresh(
     source failures; each source fails independently and is recorded."""
     if trigger not in TRIGGERS:
         raise ValueError(f"unknown trigger {trigger!r}")
-    lease = int(config.settings.refresh.get("lease_minutes", 30)) if isinstance(
-        config.settings.refresh, dict) else 30
+    lease = lease_minutes(config)
     conn = get_connection(config.db_path)
     try:
         migrate(conn)
-        run_id = acquire_refresh_run(conn, trigger, now_fn(), lease_minutes=lease)
+        run_id = acquire_refresh_run(conn, trigger, now_fn(), lease_minutes=lease,
+                                     max_run_minutes=MAX_RUN_MINUTES)
         if run_id is None:
             logger.info("refresh (%s) skipped: another refresh is running", trigger)
             return RefreshOutcome(status=BUSY, error="another refresh is already running")
@@ -92,8 +134,9 @@ def run_refresh(
 
         try:
             discover = discovery or run_discovery  # looked up per call (patchable in tests)
-            result = asyncio.run(discover(config, conn, source_filter=source_filter, now=now_fn(),
-                                           on_source_done=on_source_done))
+            with _Heartbeat(config, run_id, now_fn):
+                result = asyncio.run(discover(config, conn, source_filter=source_filter, now=now_fn(),
+                                               on_source_done=on_source_done))
         except Exception as exc:  # unexpected: record it, never leave the run 'running'
             logger.exception("refresh %s failed", run_id)
             finish_refresh_run(conn, run_id, FAILED, "{}", str(exc), now_fn())
@@ -148,10 +191,10 @@ def refresh_status(config: Config, now: datetime | None = None) -> dict[str, Any
         sources = list_source_refresh_status(conn)
     finally:
         conn.close()
-    lease = int(config.settings.refresh.get("lease_minutes", 30)) if isinstance(
-        config.settings.refresh, dict) else 30
-    cutoff = (now - timedelta(minutes=lease)).isoformat()
-    running = next((r for r in runs if r["status"] == "running" and r["heartbeat_at"] >= cutoff), None)
+    cutoff = (now - timedelta(minutes=lease_minutes(config))).isoformat()
+    too_old = (now - timedelta(minutes=MAX_RUN_MINUTES)).isoformat()
+    running = next((r for r in runs if r["status"] == "running" and r["heartbeat_at"] >= cutoff
+                    and r["started_at"] >= too_old), None)
     finished = [r for r in runs if r["status"] not in ("running",)]
     last = finished[0] if finished else None
     last_success = next((r for r in finished if r["status"] in (SUCCESS, PARTIAL)), None)

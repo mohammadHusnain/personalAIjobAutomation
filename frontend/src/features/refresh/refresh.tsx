@@ -17,19 +17,25 @@ interface RefreshValue {
 const RefreshContext = createContext<RefreshValue | null>(null);
 
 /**
- * One poller for the whole app: every 60 s normally, every 3 s while a refresh (manual or
- * scheduled) runs. When a run finishes, all lists reload.
+ * One poller for the whole app: every 30 s normally, every 3 s while a refresh (manual or
+ * scheduled) runs, paused while the tab is hidden. When a run finishes, all lists reload.
  */
 export function RefreshProvider({ children }: { children: ReactNode }) {
   const { runningTask, startTask, bumpData } = useApp();
   const [status, setStatus] = useState<RefreshStatus | null>(null);
   const wasRunning = useRef(false);
+  const lastRunId = useRef<number | null>(null);
 
   const load = useCallback(async () => {
     try {
       const next = await api.get<RefreshStatus>("/refresh/status");
-      if (wasRunning.current && !next.running) bumpData();
+      // Reload lists whenever a refresh has finished since the last check - including one that
+      // started and ended between two checks (e.g. a quick scheduled run from Task Scheduler).
+      const finishedId = next.last_run?.id ?? null;
+      const newRunFinished = lastRunId.current !== null && finishedId !== null && finishedId !== lastRunId.current;
+      if ((wasRunning.current && !next.running) || newRunFinished) bumpData();
       wasRunning.current = Boolean(next.running);
+      lastRunId.current = finishedId;
       setStatus(next);
     } catch {
       /* server briefly unavailable; next poll retries */
@@ -45,7 +51,7 @@ export function RefreshProvider({ children }: { children: ReactNode }) {
     // No polling while the tab is hidden; catch up as soon as it is visible again.
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") void load();
-    }, refreshing ? 3000 : 60_000);
+    }, refreshing ? 3000 : 30_000);
     const onVisible = () => { if (document.visibilityState === "visible") void load(); };
     document.addEventListener("visibilitychange", onVisible);
     return () => {

@@ -199,6 +199,12 @@ MIGRATIONS: list[str] = [
     DROP INDEX IF EXISTS idx_jobs_role_family;
     DROP INDEX IF EXISTS idx_jobs_location_class;
     """,
+    # v7 — drop idx_jobs_posted_at: it repeats the first column of idx_jobs_listing, and the
+    # planner preferred it for text searches, then read every recent row instead of filtering
+    # status / experience in the covering index first (5-10x slower search on large data).
+    """
+    DROP INDEX IF EXISTS idx_jobs_posted_at;
+    """,
 ]
 
 # Python backfills run right after the matching migration (index = schema version).
@@ -846,25 +852,30 @@ def list_job_changes(conn: sqlite3.Connection, job_id: str) -> list[dict[str, An
 
 
 def acquire_refresh_run(
-    conn: sqlite3.Connection, trigger: str, now: datetime, lease_minutes: int = 30,
+    conn: sqlite3.Connection, trigger: str, now: datetime, lease_minutes: int = 3,
+    max_run_minutes: int = 30,
 ) -> int | None:
     """Start a refresh run if none is active. Works across processes (scheduled task + web app).
 
     A 'running' row whose heartbeat is older than the lease belongs to a run that died
-    (crash, shutdown); it is marked 'interrupted' and a new run may start.
+    (crash, app closed mid-refresh); it is marked 'interrupted' and a new run may start. A live
+    run beats every ~30 s, so a short lease frees the lock within minutes of a crash. A run
+    older than max_run_minutes is treated as stuck even if it still beats.
     Returns the new run id, or None if another run is active.
     """
     from datetime import timedelta
     cutoff = (now - timedelta(minutes=lease_minutes)).isoformat()
+    too_old = (now - timedelta(minutes=max_run_minutes)).isoformat()
     stamp = now.isoformat()
     conn.commit()  # close any implicit transaction before taking the write lock
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute(
             "UPDATE refresh_runs SET status = 'interrupted', finished_at = ?, "
-            "error = 'no heartbeat; process stopped before finishing' "
-            "WHERE status = 'running' AND heartbeat_at < ?",
-            (stamp, cutoff),
+            "error = CASE WHEN heartbeat_at < ? THEN 'no heartbeat; process stopped before finishing' "
+            "ELSE 'ran longer than the maximum and was treated as stuck' END "
+            "WHERE status = 'running' AND (heartbeat_at < ? OR started_at < ?)",
+            (stamp, cutoff, cutoff, too_old),
         )
         busy = conn.execute("SELECT 1 FROM refresh_runs WHERE status = 'running'").fetchone()
         if busy:
